@@ -141,6 +141,11 @@
 
     async detectBackendProxy() {
       if (this.hasBackendProxy !== null) return this.hasBackendProxy;
+      const host = typeof location !== 'undefined' ? location.hostname : '';
+      if (host && host !== 'localhost' && host !== '127.0.0.1') {
+        this.hasBackendProxy = false;
+        return false;
+      }
       try {
         const res = await fetch('/api/health', { cache: 'no-store' });
         if (res.ok) {
@@ -250,11 +255,12 @@
         }
         if (rXau.status === 'fulfilled' && rXau.value && Number.isFinite(Number(rXau.value.price))) {
           const px = Number(rXau.value.price);
+          const paxgChg = this.quotes.PAXGUSDT ? this.quotes.PAXGUSDT.changePct : 0;
           this._applyQuote('XAUUSD', {
             price: Math.round(px * 100) / 100,
             bid: Math.round((px - 0.18) * 100) / 100,
             ask: Math.round((px + 0.18) * 100) / 100,
-            changePct: this.quotes.XAUUSD ? this.quotes.XAUUSD.changePct : 0,
+            changePct: (this.quotes.XAUUSD && Number.isFinite(this.quotes.XAUUSD.changePct)) ? this.quotes.XAUUSD.changePct : paxgChg,
             source: 'Gold-API Spot'
           });
         }
