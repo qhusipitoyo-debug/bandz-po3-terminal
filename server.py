@@ -28,7 +28,7 @@ YAHOO_CHART_BASE = "https://query1.finance.yahoo.com/v8/finance/chart"
 _CACHE = {}
 _CACHE_LOCK = threading.Lock()
 _QUOTES_LOCK = threading.Lock()
-_CACHE_TTL_CANDLES = 4.0
+_CACHE_TTL_CANDLES = 8.0
 _CACHE_TTL_QUOTES = 1.5
 
 ASSET_PEERS = {
@@ -130,11 +130,11 @@ def fetch_yahoo_klines(yahoo_sym: str, interval: str = "5m", limit: int = 720):
     need_3m = interval == "3m"
     y_iv = "1m" if need_3m else ("1h" if interval == "60" else interval)
     rng_map = {
-        "1m": "5d",
-        "5m": "1mo",
+        "1m": "2d",
+        "5m": "5d",
         "15m": "1mo",
         "30m": "1mo",
-        "1h": "3mo",
+        "1h": "1mo",
         "1d": "2y",
     }
     rng = rng_map.get(y_iv, "1mo")
@@ -324,6 +324,11 @@ def build_synthetic_cross(xau_bars, fx_bars):
 def fetch_po3_bundle(symbol: str, interval: str = "5m", limit: int = 720):
     sym = symbol.upper()
     lim = max(100, min(int(limit), 1000))
+    bkey = f"bundle:{sym}:{interval}:{lim}"
+    now = time.time()
+    cached = _CACHE.get(bkey)
+    if cached and (now - cached[0]) < _CACHE_TTL_CANDLES:
+        return cached[1]
 
     if sym == "XAUUSD":
         def safe_res(fut, default=None):
@@ -368,7 +373,7 @@ def fetch_po3_bundle(symbol: str, interval: str = "5m", limit: int = 720):
 
         xaueur_bars = build_synthetic_cross(gc_bars, eu_bars)
         xaugbp_bars = build_synthetic_cross(gc_bars, gb_bars)
-        return {
+        res = {
             "symbol": "XAUUSD",
             "interval": interval,
             "source": source_name,
@@ -380,6 +385,8 @@ def fetch_po3_bundle(symbol: str, interval: str = "5m", limit: int = 720):
                 {"name": "XAUGBP", "logo": "xaugbp", "invert": False, "bars": xaugbp_bars},
             ],
         }
+        _CACHE[bkey] = (time.time(), res)
+        return res
 
     # Crypto (Binance Vision) + PAXGUSDT
     peer_syms = ASSET_PEERS.get(sym, ["BTCUSDT", "ETHUSDT", "SOLUSDT"])
@@ -405,7 +412,7 @@ def fetch_po3_bundle(symbol: str, interval: str = "5m", limit: int = 720):
                 "bars": p_bars,
             })
 
-    return {
+    res = {
         "symbol": sym,
         "interval": interval,
         "source": "Binance Vision Spot",
@@ -413,6 +420,8 @@ def fetch_po3_bundle(symbol: str, interval: str = "5m", limit: int = 720):
         "bars": main_bars,
         "peers": peers,
     }
+    _CACHE[bkey] = (time.time(), res)
+    return res
 
 
 class BandzTerminalHandler(http.server.SimpleHTTPRequestHandler):
