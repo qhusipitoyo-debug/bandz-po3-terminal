@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#03080d">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%2307151e'/><text x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-size='38' fill='%2327d5e0'>◈</text></svg>">
+  <title>Bandz Po3 Profiler Terminal — Live Trading Emas &amp; Kripto</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700;800&family=Manrope:wght@600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="theme.css">
+</head>
+<body>
+  <div class="shell">
+
+    <!-- Top Header -->
+    <header class="glass" id="mainTop">
+      <div class="brand">
+        <div class="logo">◈</div>
+        <div>
+          <h1>Bandz Po3 Profiler Terminal</h1>
+          <p>Calibrated v6.0 Interactive Web Trading · Live Feed Binance Vision &amp; Deriv / Gold Spot</p>
+        </div>
+      </div>
+      <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+        <div class="live"><span class="dot"></span> <span id="clockDisplay" class="mono">--:--:-- WITA</span></div>
+        <div class="live-stream-badge" id="feedStatusBadge"><span class="live-pulse-dot"></span> MENGHUBUNGKAN FEED...</div>
+        <button class="btn-action" id="btnSoundToggle" title="Aktifkan suara beep saat sinyal Po3 atau TP/SL terpicu">🔕 Suara: OFF</button>
+      </div>
+    </header>
+
+    <!-- Top Live Market Ticker (Klik untuk ganti chart aktif) -->
+    <div class="ticker-bar" id="topTickerBar"></div>
+
+    <!-- Calibration & Feed Control Bar -->
+    <div class="calib-control">
+      <div class="controls-bar">
+        <div class="control-group">
+          <span class="control-label">Market:</span>
+          <select id="selectSymbol" class="ctrl-select">
+            <option value="XAUUSD">🪙 XAU/USD (Emas Spot / COMEX)</option>
+            <option value="PAXGUSDT">🥇 PAXG/USDT (Gold 24/7 Binance)</option>
+            <option value="BTCUSDT">₿ BTC/USDT (Bitcoin)</option>
+            <option value="ETHUSDT">Ξ ETH/USDT (Ethereum)</option>
+            <option value="SOLUSDT">◎ SOL/USDT (Solana)</option>
+            <option value="XRPUSDT">✕ XRP/USDT (Ripple)</option>
+          </select>
+
+          <span class="control-label" style="margin-left:4px;">TF:</span>
+          <div class="control-group" id="tfButtons">
+            <button class="chip" data-tf="1m">1m</button>
+            <button class="chip" data-tf="3m">3m</button>
+            <button class="chip active" data-tf="5m">5m</button>
+            <button class="chip" data-tf="15m">15m</button>
+            <button class="chip" data-tf="30m">30m</button>
+            <button class="chip" data-tf="1h">1H</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <span class="control-label">Live Feed:</span>
+          <select id="selectFeedProvider" class="ctrl-select">
+            <option value="auto">Auto Live (Binance Vision + Gold Spot/COMEX)</option>
+            <option value="binance">Binance Vision Direct (24/7 WS)</option>
+            <option value="deriv">Deriv WebSocket v3 (frxXAUUSD / cryBTCUSD)</option>
+          </select>
+          <input id="inputDerivAppId" class="ctrl-input mono" type="text" value="1089" style="width:72px; display:none;" title="Deriv App ID (default 1089)">
+
+          <span class="control-label">T-Spot:</span>
+          <select id="selectStrict" class="ctrl-select">
+            <option value="Calibrated">Calibrated (v6)</option>
+            <option value="Open">Open</option>
+            <option value="Easy">Easy</option>
+            <option value="Medium">Medium</option>
+            <option value="Hard">Hard</option>
+            <option value="Max">Max</option>
+          </select>
+
+          <span class="control-label">Ladder:</span>
+          <select id="selectPreset" class="ctrl-select">
+            <option value="6H / 90m">6H / 90m</option>
+            <option value="4H / 1H">4H / 1H</option>
+            <option value="7H / 1H">7H / 1H</option>
+          </select>
+
+          <button class="btn-action" id="btnTogglePineDrawer">⚙️ Input Pine Lengkap</button>
+          <button class="btn-action" id="btnForceRefresh">🔄 Refresh Data</button>
+        </div>
+      </div>
+
+      <!-- Collapsible Full Pine Script Inputs Drawer -->
+      <div id="pineDrawer" class="pine-drawer" style="display:none;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
+          <b style="font:800 13px Manrope; color:var(--aqua);">⚙️ Kalibrasi Parameter Bandz_Po3_Profiler_Calibrated.pine (v6.0)</b>
+          <button class="btn-action" id="btnResetPine">↺ Reset Default Pine</button>
+        </div>
+
+        <div class="pine-grid" id="pineInputsGrid">
+          <label class="pine-field"><span>Entry Mode (C3/C4)</span>
+            <select data-cfg="poOrdEntryMode" class="ctrl-select">
+              <option value="Near edge">Near edge</option>
+              <option value="Midpoint">Midpoint</option>
+              <option value="Far edge">Far edge</option>
+              <option value="Market">Market</option>
+            </select>
+          </label>
+          <label class="pine-field"><span>T-Spot Anchor Mode</span>
+            <select data-cfg="poTSpotMode" class="ctrl-select">
+              <option value="Close → range %">Close → range %</option>
+              <option value="C2 open → wick %">C2 open → wick %</option>
+            </select>
+          </label>
+          <label class="pine-field"><span>Sequence Bias</span>
+            <select data-cfg="poProfileBias" class="ctrl-select">
+              <option value="Auto">Auto</option>
+              <option value="Bullish only">Bullish only</option>
+              <option value="Bearish only">Bearish only</option>
+            </select>
+          </label>
+          <label class="pine-field"><span>SSMT Filter</span>
+            <select data-cfg="poSsmtBias" class="ctrl-select">
+              <option value="Auto-Filter">Auto-Filter</option>
+              <option value="Off">Off</option>
+              <option value="Bullish only">Bullish only</option>
+              <option value="Bearish only">Bearish only</option>
+            </select>
+          </label>
+          <label class="pine-field"><span>CISD Sensitivity</span>
+            <select data-cfg="poCisdSens" class="ctrl-select">
+              <option value="Standard">Standard</option>
+              <option value="Sensitive">Sensitive</option>
+            </select>
+          </label>
+          <label class="pine-field"><span>Sequence CISD From</span>
+            <select data-cfg="poSeqCisdTf" class="ctrl-select">
+              <option value="Chart">Chart</option>
+              <option value="3m">3m</option>
+              <option value="5m">5m</option>
+            </select>
+          </label>
+          <label class="pine-field"><span>TP1 Target</span>
+            <select data-cfg="poOrdTp1Mode" class="ctrl-select">
+              <option value="C1 midpoint">C1 midpoint</option>
+              <option value="C1 opposite extreme">C1 opposite extreme</option>
+              <option value="RR">RR</option>
+            </select>
+          </label>
+          <label class="pine-field"><span>TP2 Target</span>
+            <select data-cfg="poOrdTp2Mode" class="ctrl-select">
+              <option value="C1 opposite extreme">C1 opposite extreme</option>
+              <option value="RR">RR</option>
+            </select>
+          </label>
+          <label class="pine-field"><span>Depth C3 %</span>
+            <input type="number" step="5" min="5" max="100" data-cfg="poT50" class="ctrl-input mono">
+          </label>
+          <label class="pine-field"><span>Depth C4 %</span>
+            <input type="number" step="5" min="5" max="100" data-cfg="poT25" class="ctrl-input mono">
+          </label>
+          <label class="pine-field"><span>Min C2 Sweep %</span>
+            <input type="number" step="1" min="0" max="100" data-cfg="poC2MinSweep" class="ctrl-input mono">
+          </label>
+          <label class="pine-field"><span>SL Buffer % of C2</span>
+            <input type="number" step="1" min="0" max="200" data-cfg="poOrdSlBuf" class="ctrl-input mono">
+          </label>
+          <label class="pine-field"><span>Min SL Distance (x ATR 14)</span>
+            <input type="number" step="0.05" min="0" max="5" data-cfg="poSlAtrFloor" class="ctrl-input mono">
+          </label>
+          <label class="pine-field"><span>TP1 Fallback RR / TP2 RR</span>
+            <div style="display:flex; gap:6px;">
+              <input type="number" step="0.5" min="0.5" max="20" data-cfg="poOrdTp1Rr" class="ctrl-input mono" style="width:50%;">
+              <input type="number" step="0.5" min="1" max="40" data-cfg="poOrdTp2Rr" class="ctrl-input mono" style="width:50%;">
+            </div>
+          </label>
+          <label class="pine-field"><span>Rejection Wick % (0=off)</span>
+            <input type="number" step="5" min="0" max="100" data-cfg="poSigWickPct" class="ctrl-input mono">
+          </label>
+          <label class="pine-field"><span>NY Anchor Hour</span>
+            <input type="number" step="1" min="0" max="23" data-cfg="poAnchorH" class="ctrl-input mono">
+          </label>
+        </div>
+
+        <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:12px;">
+          <label class="pine-toggle"><input type="checkbox" data-cfg="poChartLiveOnly"> Chart: Hanya Seq Live + Order Aktif</label>
+          <label class="pine-toggle"><input type="checkbox" data-cfg="poReqC2In"> C2 Close Inside C1</label>
+          <label class="pine-toggle"><input type="checkbox" data-cfg="poReqC3Dir"> C4 Needs C3 Dir</label>
+          <label class="pine-toggle"><input type="checkbox" data-cfg="poReqLeave"> T-Spot Needs Displacement</label>
+          <label class="pine-toggle"><input type="checkbox" data-cfg="poSigCloseDir"> Signal Bar Close With Seq</label>
+          <label class="pine-toggle"><input type="checkbox" data-cfg="poOrdCisd"> Entry on CISD</label>
+          <label class="pine-toggle"><input type="checkbox" data-cfg="poOrdCisdWait"> CISD Order Waits C2 Close</label>
+          <label class="pine-toggle"><input type="checkbox" data-cfg="poOrdGate"> CISD Order Follows T-Spot Filter</label>
+          <label class="pine-toggle"><input type="checkbox" data-cfg="poOrdC3"> Entry C3</label>
+          <label class="pine-toggle"><input type="checkbox" data-cfg="poOrdC4"> Entry C4</label>
+          <label class="pine-toggle"><input type="checkbox" data-cfg="poPspOnly"> Only PSP Sequences</label>
+        </div>
+      </div>
+    </div>
+
+    <!-- Main Interactive Workspace: Chart (Left) + Signal Panel & Order Execution (Right) -->
+    <div class="workspace-grid">
+
+      <!-- Left: Live Chart & Po3 Telemetry -->
+      <div class="panel-box" style="padding:14px 16px;">
+        <!-- Pine Header Banner -->
+        <div class="po3-header-strip" id="po3HeaderStrip">
+          <div>
+            <div class="mono" style="font-size:11.5px; color:var(--muted);" id="hdrTopRow">Auto | 5m → 90m | –</div>
+            <div class="po3-phase-title tone-muted" id="hdrPhase">Memuat Phase...</div>
+          </div>
+          <div>
+            <div class="po3-tracker" id="hdrTracker">ACC ● → MANIP ○ → DIST ○ → CONT ○</div>
+            <div class="po3-sub" id="hdrDesc">Menunggu data market...</div>
+          </div>
+          <div style="text-align:right;">
+            <div class="eyebrow">Jadwal Phase Berikutnya</div>
+            <div class="po3-sub mono" id="hdrSched" style="color:#dff5fb;">–</div>
+          </div>
+        </div>
+
+        <!-- Layer Quick Toggles + Zoom Toolbar -->
+        <div class="chart-toolbar">
+          <div class="control-group" id="layerQuickToggles">
+            <button class="chip active" data-layer="po3ShowCandles">HTF Lanes</button>
+            <button class="chip active" data-layer="po3ShowTSpot">T-Spot</button>
+            <button class="chip active" data-layer="po3ShowCisd">CISD</button>
+            <button class="chip active" data-layer="po3ShowStdv">STDV</button>
+            <button class="chip active" data-layer="po3ShowSmt">SMT/SSMT</button>
+            <button class="chip active" data-layer="po3ShowEFvg">Entry FVG</button>
+            <button class="chip active" data-layer="po3ShowLevels">Levels/Opens</button>
+            <button class="chip active" data-layer="po3ShowLiq">BSL/SSL</button>
+            <button class="chip active" data-layer="poOrdOn">Po3 Orders</button>
+          </div>
+          <div class="control-group">
+            <button class="btn-action" id="btnZoomIn">＋</button>
+            <button class="btn-action" id="btnZoomOut">－</button>
+            <button class="btn-action" id="btnResetChart">⟲ Auto-Fit</button>
+          </div>
+        </div>
+
+        <!-- Interactive Canvas Chart -->
+        <div class="chart-canvas-wrap">
+          <canvas id="po3ChartCanvas"></canvas>
+        </div>
+
+        <!-- Peers & Pine Checklist -->
+        <div style="margin-top:10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+          <div class="peers-strip" id="peersStrip"></div>
+          <div class="peers-strip" id="checklistStrip"></div>
+        </div>
+      </div>
+
+      <!-- Right: Bandz Signal Panel + Buy/Sell Order Execution Ticket -->
+      <div style="display:flex; flex-direction:column; gap:14px;">
+
+        <!-- Bandz Po3 Signal Panel (Exact Pine Table) -->
+        <div class="panel-box" style="padding:15px 16px;">
+          <div class="panel-header" style="margin-bottom:10px; padding-bottom:8px;">
+            <div>
+              <div class="eyebrow">Bandz Po3 Signal Panel</div>
+              <h3 id="panelAssetTitle">XAU/USD · 5m</h3>
+            </div>
+            <div style="display:flex; gap:6px;">
+              <button class="btn-action" id="btnLoadPo3ToTicket" title="Isi Entry, SL, TP1, TP2 dari sinyal Po3 ke form eksekusi">⚡ Isi ke Ticket</button>
+              <button class="btn-action" id="btnCopyPo3Signal">📋 Salin</button>
+            </div>
+          </div>
+
+          <div class="sig-action-row" id="sigActionBanner">
+            <span id="sigActionText">Memuat sinyal...</span>
+          </div>
+
+          <table class="sig-panel-table">
+            <tbody id="sigPanelBody"></tbody>
+          </table>
+        </div>
+
+        <!-- Interactive Buy / Sell & TP / SL Order Execution Ticket -->
+        <div class="ticket-box">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+            <div>
+              <div class="eyebrow">Eksekusi Order Trading</div>
+              <b style="font:800 15px Manrope; color:#fff;" id="ticketLivePrice">Bid: – | Ask: –</b>
+            </div>
+            <span class="badge-pill accent" id="ticketEquityBadge">Equity: $10,000.00</span>
+          </div>
+
+          <div class="ticket-tabs" id="orderTypeTabs">
+            <button class="chip active" data-otype="MARKET">MARKET</button>
+            <button class="chip" data-otype="LIMIT">LIMIT</button>
+            <button class="chip" data-otype="STOP">STOP</button>
+          </div>
+
+          <div class="ticket-field-grid">
+            <div class="field-wrap">
+              <label><span>Qty / Units</span>
+                <span>
+                  <button class="pick-btn" data-risk="0.5">0.5%</button> ·
+                  <button class="pick-btn" data-risk="1">1%</button> ·
+                  <button class="pick-btn" data-risk="2">2%</button>
+                </span>
+              </label>
+              <input id="inQty" type="number" step="any" value="1" class="ctrl-input mono">
+            </div>
+            <div class="field-wrap">
+              <label><span>Harga Entry</span> <button class="pick-btn" data-pick="entry">🎯 Pick Chart</button></label>
+              <input id="inEntry" type="number" step="any" class="ctrl-input mono" placeholder="Auto Market">
+            </div>
+            <div class="field-wrap">
+              <label><span>Stop Loss (SL)</span> <button class="pick-btn" data-pick="sl">🎯 Pick Chart</button></label>
+              <input id="inSl" type="number" step="any" class="ctrl-input mono" placeholder="Opsional">
+            </div>
+            <div class="field-wrap">
+              <label><span>TP1 (Partial + BE)</span> <button class="pick-btn" data-pick="tp1">🎯 Pick Chart</button></label>
+              <input id="inTp1" type="number" step="any" class="ctrl-input mono" placeholder="Opsional">
+            </div>
+            <div class="field-wrap">
+              <label><span>TP2 (Runner Target)</span> <button class="pick-btn" data-pick="tp2">🎯 Pick Chart</button></label>
+              <input id="inTp2" type="number" step="any" class="ctrl-input mono" placeholder="Opsional">
+            </div>
+            <div class="field-wrap" style="justify-content:flex-end;">
+              <label class="pine-toggle" style="margin-top:auto; padding:6px 8px;">
+                <input id="inAutoBe" type="checkbox" checked> Auto SL → BE saat TP1 (50%)
+              </label>
+            </div>
+          </div>
+
+          <div class="rrr-preview mono" id="rrrPreview">
+            <span>Risk: –</span>
+            <span>RRR: –</span>
+            <span>Target: –</span>
+          </div>
+
+          <div class="exec-btn-row">
+            <button class="btn-buy" id="btnExecBuy">▲ BUY / LONG</button>
+            <button class="btn-sell" id="btnExecSell">▼ SELL / SHORT</button>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- Trade Desk Portfolio, Active Positions, Backtest Stats & Alert Log -->
+    <div class="panel-box" style="margin-top:18px;">
+      <div class="panel-header">
+        <div>
+          <div class="eyebrow">Manajemen Posisi &amp; Statistik</div>
+          <h3>Trading Desk Aktif, Riwayat Order &amp; Backtest Po3</h3>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+          <div class="control-group" id="deskTabs">
+            <button class="chip active" data-dtab="active">Posisi &amp; Order Aktif</button>
+            <button class="chip" data-dtab="history">Riwayat Manual</button>
+            <button class="chip" data-dtab="po3stats">Backtest Po3 (Chart Bars)</button>
+            <button class="chip" data-dtab="alerts">Log Alert Real-Time</button>
+          </div>
+          <button class="btn-action" id="btnResetDesk">↺ Reset Saldo $10k</button>
+        </div>
+      </div>
+
+      <div class="wallet-stats" id="walletStatsGrid"></div>
+
+      <div id="deskTabContent" style="overflow-x:auto;"></div>
+    </div>
+
+    <!-- Multi-Market Po3 Scanner (Emas & Kripto Overview) -->
+    <div class="panel-box" style="margin-top:18px;">
+      <div class="panel-header">
+        <div>
+          <div class="eyebrow">Multi-Market Po3 Scanner</div>
+          <h3>Ringkasan Sinyal Emas &amp; Kripto (Klik untuk Buka di Chart)</h3>
+          <p>Menjalankan algoritma Bandz Po3 Calibrated secara paralel untuk mendeteksi setup aktif di seluruh market target.</p>
+        </div>
+        <button class="btn-action" id="btnScanAll">🔍 Scan Semua Market</button>
+      </div>
+      <div class="scanner-grid" id="scannerGrid"></div>
+    </div>
+
+    <div class="footer">
+      Bandz Po3 Profiler Web Trading Terminal — Faithful port of <code>Bandz_Po3_Profiler_Calibrated.pine</code> (v6.0) dengan tampilan MacroIntel Glassmorphism. Live feed dari Binance Vision &amp; Gold Spot/COMEX / Deriv WS. Bukan saran finansial.
+    </div>
+
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="po3-engine.js"></script>
+  <script src="feed-manager.js"></script>
+  <script src="trade-desk.js"></script>
+  <script src="po3-chart.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

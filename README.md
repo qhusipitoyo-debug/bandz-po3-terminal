@@ -1,0 +1,36 @@
+# Bandz Po3 Profiler Terminal — Interactive Web Trading (Emas & Kripto)
+
+Web trading terminal interaktif hasil port penuh dari indikator TradingView **`Bandz_Po3_Profiler_Calibrated.pine` (v6.0)** dengan UI dark glassmorphism bergaya **MacroIntel Terminal** (`https://qhusipitoyo-debug.github.io/macro-signal-terminal/`).
+
+## ✨ Fitur Utama
+
+1. **Port Penuh `Bandz_Po3_Profiler_Calibrated.pine` (v6.0)**
+   - **HTF Candle Cutter (NY-Anchored 18:00)**: 3 lane HTF paralel (`30m`, `90m`, `6H` / `4H / 1H` / `7H / 1H`) lengkap dengan FVG, VI, Midpoint, Sweep lines, PSP highlight, High/Low time stamps, dan **live countdown timer**.
+   - **Po3 Sequence Profiler (`C1 ACC` → `C2 MANIP` → `C3 DIST` → `C4 CONT`)**: Deteksi `xC2`, filter phantom-C2, C1 sweep depth check, C2 reclaim check, dan T-Spot zones (`Close → range %` & `C2 open → wick %`).
+   - **Calibrated Strictness & Anti-Fake Gate**: Pilihan filter `Calibrated`, `Open`, `Easy`, `Medium`, `Hard`, `Max` + `Signal bar close with sequence` + `Rejection wick %`.
+   - **CISD + 3m/5m MTF Aggregation + STDV Projection (`-2, -2.5, -4, -4.5`)**.
+   - **SMT & SSMT Multi-Asset Divergence**: Otomatis menarik data aset korelasi real-time (`BTC ↔ ETH/SOL/XRP`, `XAU/USD ↔ SI1!/XAUEUR/XAUGBP`) untuk memvalidasi SMT, SSMT kuartal 90m/6H, dan PSP.
+   - **Entry FVGs, Key Opens & HTF Liquidity**: PDH, PDL, PD-EQ, Daily/Weekly Open, NY Auto Opens, Vertical Opens, dan HTF `BSL / SSL`.
+
+2. **Live Market Feeds (Emas & Kripto)**
+   - **Kripto & Gold Token 24/7**: Real-time WebSocket & REST dari **Binance Vision** (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `XRPUSDT`, `PAXGUSDT`).
+   - **Emas Spot & COMEX (`XAU/USD`)**: Live proxy via `server.py` menggabungkan **Gold-API Spot** + **Yahoo Finance COMEX (`GC=F`, `SI=F`, `EURUSD=X`, `GBPUSD=X`)**.
+   - **Deriv WebSocket v3**: Opsi live feed `wss://ws.derivws.com/websockets/v3` (`frxXAUUSD`, `cryBTCUSD`, `cryETHUSD`) dengan fallback otomatis ke Auto Feed bila koneksi diblokir ISP/firewall.
+
+3. **Live Grafik Interaktif & Trade Execution Desk (Buy/Sell + TP/SL)**
+   - Grafik HTML5 Canvas HiDPI interaktif (Pan, Wheel-Zoom, Crosshair OHLCV, Pick-Price-on-Chart).
+   - **Order Entry Ticket**: Eksekusi **Market / Limit / Stop** `BUY / LONG` dan `SELL / SHORT` lengkap dengan **SL**, **TP1 (partial close 50% + Auto Breakeven)**, **TP2**, Kalkulator Risk % posisi otomatis, tombol **1-Klik `Isi ke Ticket` dari sinyal Bandz Po3**, dan manajemen posisi live (PnL real-time, `SL → BE`, `Close 50%`, `Edit SL/TP`, `Close`).
+
+## 🚀 Menjalankan di Localhost
+
+```bash
+cd /home/canary1/.gemini/antigravity/scratch/bandz-po3-terminal
+python3 server.py --port 8080
+```
+Buka browser ke: **http://localhost:8080**
+
+## 🧪 Menjalankan Automated Tests
+
+```bash
+node tests/test-po3-engine.mjs
+```

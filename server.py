@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""
+Bandz Po3 Profiler Web Trading Terminal — Localhost Server & Live Market Feed Proxy
+Serves the static web trading app and proxies live Gold (Spot + COMEX/Yahoo) and
+Crypto (Binance Vision) OHLCV candles & quotes with zero external Python dependencies.
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import http.server
+import json
+import os
+import socketserver
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_PORT = 8080
+DIRECTORY = os.path.dirname(os.path.abspath(__file__))
+
+BINANCE_VISION_REST = "https://data-api.binance.vision/api/v3"
+GOLD_API_BASE = "https://api.gold-api.com/price"
+YAHOO_CHART_BASE = "https://query1.finance.yahoo.com/v8/finance/chart"
+
+# Simple in-memory TTL cache to prevent upstream rate limits when multiple panels poll
+_CACHE = {}
+_CACHE_TTL_CANDLES = 4.0
+_CACHE_TTL_QUOTES = 1.5
+
+ASSET_PEERS = {
+    "XAUUSD": ["SI=F", "EURUSD=X", "GBPUSD=X"],
+    "PAXGUSDT": ["BTCUSDT", "ETHUSDT", "SOLUSDT"],
+    "BTCUSDT": ["ETHUSDT", "SOLUSDT", "XRPUSDT"],
+    "ETHUSDT": ["BTCUSDT", "SOLUSDT", "XRPUSDT"],
+    "SOLUSDT": ["BTCUSDT", "ETHUSDT", "XRPUSDT"],
+    "XRPUSDT": ["BTCUSDT", "ETHUSDT", "SOLUSDT"],
+}
+
+
+def _http_get_json(url: str, timeout: float = 6.0):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _interval_ms(interval: str) -> int:
+    mapping = {
+        "1m": 60_000,
+        "3m": 180_000,
+        "5m": 300_000,
+        "15m": 900_000,
+        "30m": 1_800_000,
+        "1h": 3_600_000,
+        "60": 3_600_000,
+        "4h": 14_400_000,
+        "1d": 86_400_000,
+    }
+    return mapping.get(interval, 300_000)
+
+
+def fetch_binance_klines(symbol: str, interval: str = "5m", limit: int = 720):
+    iv = "1h" if interval == "60" else interval
+    lim = max(50, min(int(limit), 1000))
+    cache_key = f"bn:{symbol}:{iv}:{lim}"
+    now = time.time()
+    cached = _CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _CACHE_TTL_CANDLES:
+        return cached[1]
+
+    url = f"{BINANCE_VISION_REST}/klines?symbol={urllib.parse.quote(symbol)}&interval={urllib.parse.quote(iv)}&limit={lim}"
+    raw = _http_get_json(url, timeout=6.0)
+    bars = []
+    for row in raw:
+        bars.append({
+            "t": int(row[0]),
+            "tc": int(row[6]),
+            "o": float(row[1]),
+            "h": float(row[2]),
+            "l": float(row[3]),
+            "c": float(row[4]),
+            "v": float(row[5]),
+        })
+    _CACHE[cache_key] = (now, bars)
+    return bars
+
+
+def _aggregate_3m_bars(bars_1m):
+    if not bars_1m:
+        return []
+    out = []
+    bucket_ms = 180_000
+    cur_bucket = None
+    cur = None
+    for b in bars_1m:
+        bk = (b["t"] // bucket_ms) * bucket_ms
+        if cur_bucket != bk:
+            if cur is not None:
+                out.append(cur)
+            cur_bucket = bk
+            cur = {
+                "t": bk,
+                "tc": bk + bucket_ms - 1,
+                "o": b["o"],
+                "h": b["h"],
+                "l": b["l"],
+                "c": b["c"],
+                "v": b.get("v", 0.0),
+            }
+        else:
+            cur["h"] = max(cur["h"], b["h"])
+            cur["l"] = min(cur["l"], b["l"])
+            cur["c"] = b["c"]
+            cur["v"] += b.get("v", 0.0)
+    if cur is not None:
+        out.append(cur)
+    return out
+
+
+def fetch_yahoo_klines(yahoo_sym: str, interval: str = "5m", limit: int = 720):
+    need_3m = interval == "3m"
+    y_iv = "1m" if need_3m else ("1h" if interval == "60" else interval)
+    rng_map = {
+        "1m": "5d",
+        "5m": "1mo",
+        "15m": "1mo",
+        "30m": "1mo",
+        "1h": "3mo",
+        "1d": "2y",
+    }
+    rng = rng_map.get(y_iv, "1mo")
+    lim = max(50, min(int(limit), 1200))
+    cache_key = f"yh:{yahoo_sym}:{interval}:{lim}"
+    now = time.time()
+    cached = _CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _CACHE_TTL_CANDLES:
+        return cached[1]
+
+    url = (
+        f"{YAHOO_CHART_BASE}/{urllib.parse.quote(yahoo_sym)}"
+        f"?interval={urllib.parse.quote(y_iv)}&range={urllib.parse.quote(rng)}"
+    )
+    data = _http_get_json(url, timeout=7.0)
+    result = (data.get("chart") or {}).get("result") or []
+    if not result:
+        return []
+    r0 = result[0]
+    timestamps = r0.get("timestamp") or []
+    quote = ((r0.get("indicators") or {}).get("quote") or [{}])[0]
+    opens = quote.get("open") or []
+    highs = quote.get("high") or []
+    lows = quote.get("low") or []
+    closes = quote.get("close") or []
+    vols = quote.get("volume") or []
+
+    iv_ms = _interval_ms(y_iv)
+    raw_bars = []
+    for i, ts_sec in enumerate(timestamps):
+        if ts_sec is None:
+            continue
+        o = opens[i] if i < len(opens) else None
+        h = highs[i] if i < len(highs) else None
+        l = lows[i] if i < len(lows) else None
+        c = closes[i] if i < len(closes) else None
+        v = vols[i] if i < len(vols) else 0
+        if None in (o, h, l, c) or min(o, h, l, c) <= 0:
+            continue
+        t_ms = int(ts_sec) * 1000
+        # Snap timestamp cleanly to grid so chart & peer candles align
+        t_ms = (t_ms // iv_ms) * iv_ms
+        raw_bars.append({
+            "t": t_ms,
+            "tc": t_ms + iv_ms - 1,
+            "o": round(float(o), 6),
+            "h": round(float(h), 6),
+            "l": round(float(l), 6),
+            "c": round(float(c), 6),
+            "v": float(v or 0.0),
+        })
+
+    if need_3m:
+        raw_bars = _aggregate_3m_bars(raw_bars)
+
+    # Deduplicate by open timestamp keeping latest
+    dedup = {}
+    for b in raw_bars:
+        dedup[b["t"]] = b
+    bars = [dedup[k] for k in sorted(dedup.keys())][-lim:]
+    _CACHE[cache_key] = (now, bars)
+    return bars
+
+
+def fetch_gold_spot_quote():
+    out = {}
+    for sym in ("XAU", "XAG"):
+        try:
+            d = _http_get_json(f"{GOLD_API_BASE}/{sym}", timeout=4.0)
+            if "price" in d:
+                out[sym] = {
+                    "price": float(d["price"]),
+                    "updatedAt": d.get("updatedAt"),
+                }
+        except Exception:
+            pass
+    return out
+
+
+def fetch_live_quotes():
+    now = time.time()
+    cached = _CACHE.get("quotes")
+    if cached and (now - cached[0]) < _CACHE_TTL_QUOTES:
+        return cached[1]
+
+    quotes = {}
+
+    def load_binance():
+        try:
+            syms = json.dumps(["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "PAXGUSDT"], separators=(",", ":"))
+            url = f"{BINANCE_VISION_REST}/ticker/24hr?symbols={urllib.parse.quote(syms)}"
+            rows = _http_get_json(url, timeout=4.0)
+            for item in rows:
+                s = item["symbol"]
+                quotes[s] = {
+                    "price": float(item["lastPrice"]),
+                    "bid": float(item.get("bidPrice") or item["lastPrice"]),
+                    "ask": float(item.get("askPrice") or item["lastPrice"]),
+                    "changePct": float(item.get("priceChangePercent") or 0.0),
+                    "high24h": float(item.get("highPrice") or 0.0),
+                    "low24h": float(item.get("lowPrice") or 0.0),
+                    "source": "Binance Vision",
+                }
+        except Exception:
+            pass
+
+    def load_gold():
+        spot = fetch_gold_spot_quote()
+        if "XAU" in spot:
+            quotes["XAUUSD"] = {
+                "price": round(spot["XAU"]["price"], 2),
+                "bid": round(spot["XAU"]["price"] - 0.18, 2),
+                "ask": round(spot["XAU"]["price"] + 0.18, 2),
+                "changePct": None,
+                "source": "Gold-API Spot + COMEX GC=F",
+                "updatedAt": spot["XAU"].get("updatedAt"),
+            }
+        if "XAG" in spot:
+            quotes["XAGUSD"] = {
+                "price": round(spot["XAG"]["price"], 3),
+                "source": "Gold-API Spot",
+            }
+        # Enrich XAUUSD 24h change from Yahoo GC=F metadata if available
+        try:
+            yh = _http_get_json(f"{YAHOO_CHART_BASE}/GC=F?interval=1d&range=5d", timeout=4.0)
+            res = yh["chart"]["result"][0]
+            meta = res["meta"]
+            prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+            px = quotes.get("XAUUSD", {}).get("price") or meta.get("regularMarketPrice")
+            if px and prev and prev > 0:
+                quotes.setdefault("XAUUSD", {"price": round(float(px), 2), "source": "Yahoo COMEX GC=F"})
+                quotes["XAUUSD"]["changePct"] = round(((float(px) - float(prev)) / float(prev)) * 100.0, 2)
+                quotes["XAUUSD"]["futuresPrice"] = round(float(meta.get("regularMarketPrice") or px), 2)
+        except Exception:
+            pass
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        ex.submit(load_binance)
+        ex.submit(load_gold)
+
+    _CACHE["quotes"] = (now, quotes)
+    return quotes
+
+
+def build_synthetic_cross(xau_bars, fx_bars):
+    """Build XAUEUR or XAUGBP aligned to xau_bars timestamps: XAU / FX."""
+    if not xau_bars or not fx_bars:
+        return []
+    fx_map = {b["t"]: b for b in fx_bars}
+    # Forward-fill latest known FX bar for seamless alignment
+    last_fx = fx_bars[0]
+    out = []
+    for g in xau_bars:
+        fx = fx_map.get(g["t"], last_fx)
+        last_fx = fx
+        if not fx or fx["c"] <= 0:
+            continue
+        mid_fx = (fx["o"] + fx["c"]) / 2.0
+        o = g["o"] / fx["o"]
+        c = g["c"] / fx["c"]
+        h = max(o, c, g["h"] / mid_fx)
+        l = min(o, c, g["l"] / mid_fx)
+        out.append({
+            "t": g["t"],
+            "tc": g["tc"],
+            "o": round(o, 4),
+            "h": round(h, 4),
+            "l": round(l, 4),
+            "c": round(c, 4),
+            "v": g.get("v", 0.0),
+        })
+    return out
+
+
+def fetch_po3_bundle(symbol: str, interval: str = "5m", limit: int = 720):
+    sym = symbol.upper()
+    lim = max(100, min(int(limit), 1000))
+
+    if sym == "XAUUSD":
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            f_gc = ex.submit(fetch_yahoo_klines, "GC=F", interval, lim)
+            f_si = ex.submit(fetch_yahoo_klines, "SI=F", interval, lim)
+            f_eu = ex.submit(fetch_yahoo_klines, "EURUSD=X", interval, lim)
+            f_gb = ex.submit(fetch_yahoo_klines, "GBPUSD=X", interval, lim)
+            f_sp = ex.submit(fetch_gold_spot_quote)
+            gc_bars = f_gc.result()
+            si_bars = f_si.result()
+            eu_bars = f_eu.result()
+            gb_bars = f_gb.result()
+            spot = f_sp.result()
+
+        basis = 0.0
+        if "XAU" in spot and gc_bars:
+            spot_px = spot["XAU"]["price"]
+            last_gc = gc_bars[-1]["c"]
+            basis = round(spot_px - last_gc, 2)
+            # Align GC=F futures candles to Spot XAU/USD when basis is reasonable (< 3%)
+            if abs(basis) < last_gc * 0.03:
+                for b in gc_bars:
+                    b["o"] = round(b["o"] + basis, 2)
+                    b["h"] = round(b["h"] + basis, 2)
+                    b["l"] = round(b["l"] + basis, 2)
+                    b["c"] = round(b["c"] + basis, 2)
+                gc_bars[-1]["c"] = round(spot_px, 2)
+                gc_bars[-1]["h"] = max(gc_bars[-1]["h"], gc_bars[-1]["c"])
+                gc_bars[-1]["l"] = min(gc_bars[-1]["l"], gc_bars[-1]["c"])
+
+        xaueur_bars = build_synthetic_cross(gc_bars, eu_bars)
+        xaugbp_bars = build_synthetic_cross(gc_bars, gb_bars)
+        return {
+            "symbol": "XAUUSD",
+            "interval": interval,
+            "source": "Gold-API Spot + Yahoo COMEX (GC=F)",
+            "basisOffset": basis,
+            "bars": gc_bars,
+            "peers": [
+                {"name": "SI1!", "logo": "si", "invert": False, "bars": si_bars},
+                {"name": "XAUEUR", "logo": "xaueur", "invert": False, "bars": xaueur_bars},
+                {"name": "XAUGBP", "logo": "xaugbp", "invert": False, "bars": xaugbp_bars},
+            ],
+        }
+
+    # Crypto (Binance Vision) + PAXGUSDT
+    peer_syms = ASSET_PEERS.get(sym, ["BTCUSDT", "ETHUSDT", "SOLUSDT"])
+    if sym == "PAXGUSDT":
+        # PAXGUSDT can compare with BTCUSDT / ETHUSDT / SOLUSDT (or SI=F when needed)
+        peer_syms = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        f_main = ex.submit(fetch_binance_klines, sym, interval, lim)
+        f_peers = [(ps, ex.submit(fetch_binance_klines, ps, interval, lim)) for ps in peer_syms]
+        main_bars = f_main.result()
+        peers = []
+        for ps, fut in f_peers:
+            try:
+                p_bars = fut.result()
+            except Exception:
+                p_bars = []
+            short = ps.replace("USDT", "")
+            peers.append({
+                "name": ps,
+                "logo": short.lower(),
+                "invert": False,
+                "bars": p_bars,
+            })
+
+    return {
+        "symbol": sym,
+        "interval": interval,
+        "source": "Binance Vision Spot",
+        "basisOffset": 0.0,
+        "bars": main_bars,
+        "peers": peers,
+    }
+
+
+class BandzTerminalHandler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=DIRECTORY, **kwargs)
+
+    def _send_json(self, payload, status=200):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path == "/api/health":
+            self._send_json({"ok": True, "ts": int(time.time() * 1000), "service": "Bandz Po3 Terminal"})
+            return
+
+        if parsed.path == "/api/quotes":
+            try:
+                self._send_json({"ok": True, "ts": int(time.time() * 1000), "quotes": fetch_live_quotes()})
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=500)
+            return
+
+        if parsed.path == "/api/bundle":
+            symbol = (qs.get("symbol") or ["BTCUSDT"])[0]
+            interval = (qs.get("interval") or ["5m"])[0]
+            limit = int((qs.get("limit") or ["720"])[0])
+            try:
+                bundle = fetch_po3_bundle(symbol, interval, limit)
+                self._send_json({"ok": True, **bundle})
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=500)
+            return
+
+        if parsed.path == "/api/candles":
+            symbol = (qs.get("symbol") or ["BTCUSDT"])[0].upper()
+            interval = (qs.get("interval") or ["5m"])[0]
+            limit = int((qs.get("limit") or ["720"])[0])
+            try:
+                if symbol == "XAUUSD":
+                    bars = fetch_po3_bundle("XAUUSD", interval, limit)["bars"]
+                else:
+                    bars = fetch_binance_klines(symbol, interval, limit)
+                self._send_json({"ok": True, "symbol": symbol, "interval": interval, "bars": bars})
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=500)
+            return
+
+        super().do_GET()
+
+    def log_message(self, format, *args):
+        # Keep console clean; only log errors or non-200
+        if len(args) >= 2 and str(args[1]).startswith(("4", "5")):
+            super().log_message(format, *args)
+
+
+class ReusableThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Bandz Po3 Profiler Web Trading Terminal")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", DEFAULT_PORT)))
+    args = parser.parse_args()
+
+    os.chdir(DIRECTORY)
+    with ReusableThreadingTCPServer(("", args.port), BandzTerminalHandler) as httpd:
+        print("=" * 64)
+        print(f"⚡ Bandz Po3 Profiler Web Trading Terminal: http://localhost:{args.port}")
+        print(f"   Markets : Emas (XAU/USD, PAXG/USDT) & Kripto (BTC, ETH, SOL, XRP)")
+        print(f"   Feeds   : Binance Vision REST+WS, Gold-API Spot + COMEX, Deriv WS")
+        print(f"   Dir     : {DIRECTORY}")
+        print("=" * 64)
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            print("\nShutting down Bandz Po3 Terminal server...")
+            httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()
