@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 import socketserver
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -25,6 +26,8 @@ YAHOO_CHART_BASE = "https://query1.finance.yahoo.com/v8/finance/chart"
 
 # Simple in-memory TTL cache to prevent upstream rate limits when multiple panels poll
 _CACHE = {}
+_CACHE_LOCK = threading.Lock()
+_QUOTES_LOCK = threading.Lock()
 _CACHE_TTL_CANDLES = 4.0
 _CACHE_TTL_QUOTES = 1.5
 
@@ -217,63 +220,75 @@ def fetch_live_quotes():
     if cached and (now - cached[0]) < _CACHE_TTL_QUOTES:
         return cached[1]
 
-    quotes = {}
+    with _QUOTES_LOCK:
+        cached = _CACHE.get("quotes")
+        if cached and (time.time() - cached[0]) < _CACHE_TTL_QUOTES:
+            return cached[1]
 
-    def load_binance():
-        try:
-            syms = json.dumps(["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "PAXGUSDT"], separators=(",", ":"))
-            url = f"{BINANCE_VISION_REST}/ticker/24hr?symbols={urllib.parse.quote(syms)}"
-            rows = _http_get_json(url, timeout=4.0)
-            for item in rows:
-                s = item["symbol"]
-                quotes[s] = {
-                    "price": float(item["lastPrice"]),
-                    "bid": float(item.get("bidPrice") or item["lastPrice"]),
-                    "ask": float(item.get("askPrice") or item["lastPrice"]),
-                    "changePct": float(item.get("priceChangePercent") or 0.0),
-                    "high24h": float(item.get("highPrice") or 0.0),
-                    "low24h": float(item.get("lowPrice") or 0.0),
-                    "source": "Binance Vision",
+        quotes = dict(cached[1]) if cached else {}
+
+        def load_binance():
+            try:
+                syms = json.dumps(["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "PAXGUSDT"], separators=(",", ":"))
+                url = f"{BINANCE_VISION_REST}/ticker/24hr?symbols={urllib.parse.quote(syms)}"
+                rows = _http_get_json(url, timeout=3.5)
+                for item in rows:
+                    s = item["symbol"]
+                    quotes[s] = {
+                        "price": float(item["lastPrice"]),
+                        "bid": float(item.get("bidPrice") or item["lastPrice"]),
+                        "ask": float(item.get("askPrice") or item["lastPrice"]),
+                        "changePct": float(item.get("priceChangePercent") or 0.0),
+                        "high24h": float(item.get("highPrice") or 0.0),
+                        "low24h": float(item.get("lowPrice") or 0.0),
+                        "source": "Binance Vision",
+                    }
+            except Exception:
+                pass
+
+        def load_gold():
+            spot = fetch_gold_spot_quote()
+            if "XAU" in spot:
+                prev_chg = quotes.get("XAUUSD", {}).get("changePct")
+                quotes["XAUUSD"] = {
+                    "price": round(spot["XAU"]["price"], 2),
+                    "bid": round(spot["XAU"]["price"] - 0.18, 2),
+                    "ask": round(spot["XAU"]["price"] + 0.18, 2),
+                    "changePct": prev_chg,
+                    "source": "Gold-API Spot + COMEX GC=F",
+                    "updatedAt": spot["XAU"].get("updatedAt"),
                 }
-        except Exception:
-            pass
+            if "XAG" in spot:
+                quotes["XAGUSD"] = {
+                    "price": round(spot["XAG"]["price"], 3),
+                    "source": "Gold-API Spot",
+                }
+            # Refresh Yahoo 24h change every ~30s instead of every 1.5s poll
+            meta_cache = _CACHE.get("gc_meta")
+            if not meta_cache or (time.time() - meta_cache[0]) > 30.0:
+                try:
+                    yh = _http_get_json(f"{YAHOO_CHART_BASE}/GC=F?interval=1d&range=5d", timeout=3.5)
+                    res = yh["chart"]["result"][0]
+                    meta = res["meta"]
+                    _CACHE["gc_meta"] = (time.time(), meta)
+                    meta_cache = _CACHE["gc_meta"]
+                except Exception:
+                    pass
+            if meta_cache:
+                meta = meta_cache[1]
+                prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+                px = quotes.get("XAUUSD", {}).get("price") or meta.get("regularMarketPrice")
+                if px and prev and prev > 0:
+                    quotes.setdefault("XAUUSD", {"price": round(float(px), 2), "source": "Yahoo COMEX GC=F"})
+                    quotes["XAUUSD"]["changePct"] = round(((float(px) - float(prev)) / float(prev)) * 100.0, 2)
+                    quotes["XAUUSD"]["futuresPrice"] = round(float(meta.get("regularMarketPrice") or px), 2)
 
-    def load_gold():
-        spot = fetch_gold_spot_quote()
-        if "XAU" in spot:
-            quotes["XAUUSD"] = {
-                "price": round(spot["XAU"]["price"], 2),
-                "bid": round(spot["XAU"]["price"] - 0.18, 2),
-                "ask": round(spot["XAU"]["price"] + 0.18, 2),
-                "changePct": None,
-                "source": "Gold-API Spot + COMEX GC=F",
-                "updatedAt": spot["XAU"].get("updatedAt"),
-            }
-        if "XAG" in spot:
-            quotes["XAGUSD"] = {
-                "price": round(spot["XAG"]["price"], 3),
-                "source": "Gold-API Spot",
-            }
-        # Enrich XAUUSD 24h change from Yahoo GC=F metadata if available
-        try:
-            yh = _http_get_json(f"{YAHOO_CHART_BASE}/GC=F?interval=1d&range=5d", timeout=4.0)
-            res = yh["chart"]["result"][0]
-            meta = res["meta"]
-            prev = meta.get("chartPreviousClose") or meta.get("previousClose")
-            px = quotes.get("XAUUSD", {}).get("price") or meta.get("regularMarketPrice")
-            if px and prev and prev > 0:
-                quotes.setdefault("XAUUSD", {"price": round(float(px), 2), "source": "Yahoo COMEX GC=F"})
-                quotes["XAUUSD"]["changePct"] = round(((float(px) - float(prev)) / float(prev)) * 100.0, 2)
-                quotes["XAUUSD"]["futuresPrice"] = round(float(meta.get("regularMarketPrice") or px), 2)
-        except Exception:
-            pass
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            ex.submit(load_binance)
+            ex.submit(load_gold)
 
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        ex.submit(load_binance)
-        ex.submit(load_gold)
-
-    _CACHE["quotes"] = (now, quotes)
-    return quotes
+        _CACHE["quotes"] = (time.time(), quotes)
+        return quotes
 
 
 def build_synthetic_cross(xau_bars, fx_bars):
@@ -311,25 +326,37 @@ def fetch_po3_bundle(symbol: str, interval: str = "5m", limit: int = 720):
     lim = max(100, min(int(limit), 1000))
 
     if sym == "XAUUSD":
+        def safe_res(fut, default=None):
+            try:
+                return fut.result()
+            except Exception:
+                return default if default is not None else []
+
         with ThreadPoolExecutor(max_workers=5) as ex:
             f_gc = ex.submit(fetch_yahoo_klines, "GC=F", interval, lim)
             f_si = ex.submit(fetch_yahoo_klines, "SI=F", interval, lim)
             f_eu = ex.submit(fetch_yahoo_klines, "EURUSD=X", interval, lim)
             f_gb = ex.submit(fetch_yahoo_klines, "GBPUSD=X", interval, lim)
             f_sp = ex.submit(fetch_gold_spot_quote)
-            gc_bars = f_gc.result()
-            si_bars = f_si.result()
-            eu_bars = f_eu.result()
-            gb_bars = f_gb.result()
-            spot = f_sp.result()
+            gc_bars = safe_res(f_gc, [])
+            si_bars = safe_res(f_si, [])
+            eu_bars = safe_res(f_eu, [])
+            gb_bars = safe_res(f_gb, [])
+            spot = safe_res(f_sp, {})
+
+        source_name = "Gold-API Spot + Yahoo COMEX (GC=F)"
+        if not gc_bars:
+            # Fallback to Binance Vision PAXGUSDT scaled to Gold-API Spot if Yahoo is temporarily rate-limited
+            gc_bars = fetch_binance_klines("PAXGUSDT", interval, lim)
+            source_name = "Gold-API Spot + Binance PAXG Fallback"
 
         basis = 0.0
         if "XAU" in spot and gc_bars:
             spot_px = spot["XAU"]["price"]
             last_gc = gc_bars[-1]["c"]
             basis = round(spot_px - last_gc, 2)
-            # Align GC=F futures candles to Spot XAU/USD when basis is reasonable (< 3%)
-            if abs(basis) < last_gc * 0.03:
+            # Align GC=F futures candles to Spot XAU/USD when basis is reasonable (< 5%)
+            if abs(basis) < last_gc * 0.05:
                 for b in gc_bars:
                     b["o"] = round(b["o"] + basis, 2)
                     b["h"] = round(b["h"] + basis, 2)
@@ -344,7 +371,7 @@ def fetch_po3_bundle(symbol: str, interval: str = "5m", limit: int = 720):
         return {
             "symbol": "XAUUSD",
             "interval": interval,
-            "source": "Gold-API Spot + Yahoo COMEX (GC=F)",
+            "source": source_name,
             "basisOffset": basis,
             "bars": gc_bars,
             "peers": [
@@ -393,14 +420,17 @@ class BandzTerminalHandler(http.server.SimpleHTTPRequestHandler):
         super().__init__(*args, directory=DIRECTORY, **kwargs)
 
     def _send_json(self, payload, status=200):
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -413,6 +443,8 @@ class BandzTerminalHandler(http.server.SimpleHTTPRequestHandler):
         if parsed.path == "/api/quotes":
             try:
                 self._send_json({"ok": True, "ts": int(time.time() * 1000), "quotes": fetch_live_quotes()})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=500)
             return
@@ -424,6 +456,8 @@ class BandzTerminalHandler(http.server.SimpleHTTPRequestHandler):
             try:
                 bundle = fetch_po3_bundle(symbol, interval, limit)
                 self._send_json({"ok": True, **bundle})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=500)
             return
@@ -438,11 +472,16 @@ class BandzTerminalHandler(http.server.SimpleHTTPRequestHandler):
                 else:
                     bars = fetch_binance_klines(symbol, interval, limit)
                 self._send_json({"ok": True, "symbol": symbol, "interval": interval, "bars": bars})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=500)
             return
 
-        super().do_GET()
+        try:
+            super().do_GET()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def log_message(self, format, *args):
         # Keep console clean; only log errors or non-200
@@ -453,6 +492,13 @@ class BandzTerminalHandler(http.server.SimpleHTTPRequestHandler):
 class ReusableThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        import sys
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def main():

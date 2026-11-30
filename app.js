@@ -857,7 +857,22 @@
       const txt = od
         ? `[Bandz Po3 Signal - ${APP.symbol} ${APP.tf}]\nAction: ${an.signalPanel.action.text}\nOrder: ${od.side === 1 ? 'BUY' : 'SELL'} ${od.kind} (${an.helpers.poOrdStatusTxt(od)})\nEntry: ${an.helpers.fmtPrice(od.entry)}\nSL: ${an.helpers.fmtPrice(od.sl)}\nTP1: ${an.helpers.fmtPrice(od.tp1)}\nTP2: ${an.helpers.fmtPrice(od.tp2)}`
         : `[Bandz Po3 - ${APP.symbol} ${APP.tf}]\nPhase: ${an.header.phaseLabel}\nAction: ${an.signalPanel.action.text}`;
-      navigator.clipboard.writeText(txt).then(() => showToast('Disalin ke Clipboard', txt, 'accent'));
+      const copyFallback = () => {
+        const ta = document.createElement('textarea');
+        ta.value = txt;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (_) {}
+        ta.remove();
+        showToast('Disalin ke Clipboard', txt, 'accent');
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(() => showToast('Disalin ke Clipboard', txt, 'accent')).catch(copyFallback);
+      } else {
+        copyFallback();
+      }
     });
 
     $('#orderTypeTabs').addEventListener('click', e => {
