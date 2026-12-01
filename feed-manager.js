@@ -306,25 +306,37 @@
       const last = bnd.bars[bnd.bars.length - 1];
       const tfMs = (TF_TO_SEC[this.activeTf] || 300) * 1000;
       const nowBucket = Math.floor(Date.now() / tfMs) * tfMs;
-      if (sym === 'XAUUSD' && nowBucket > last.t && (nowBucket - last.t) <= tfMs * 6) {
-        // Fill intermediate delayed slots up to current live bucket using live Gold-API price
-        let curT = last.t + tfMs;
-        while (curT <= nowBucket) {
-          const prevC = bnd.bars[bnd.bars.length - 1].c;
-          bnd.bars.push({
-            t: curT,
-            tc: curT + tfMs - 1,
-            o: prevC,
-            h: Math.max(prevC, px),
-            l: Math.min(prevC, px),
-            c: px,
-            v: 0
-          });
-          if (bnd.bars.length > 900) bnd.bars.shift();
-          curT += tfMs;
+      let adj = px;
+      if (sym === 'XAUUSD') {
+        if (!Number.isFinite(bnd.quoteBasis)) {
+          const d = last.c - px;
+          bnd.quoteBasis = Math.abs(d) / Math.max(last.c, 1) < 0.02 ? d : 0;
         }
+        adj = px + bnd.quoteBasis;
+      }
+      px = adj;
+      if (sym === 'XAUUSD' && nowBucket > last.t) {
+        // Bucket baru dimulai: buka SATU candle baru dari close sebelumnya (tanpa mengarang candle perantara,
+        // karena candle palsu h=l=px menghasilkan sweep/CISD/fase palsu).
+        // Bila gap lebih dari 6 candle (market tutup/weekend) jangan disambung; tunggu refresh REST.
+        if ((nowBucket - last.t) > tfMs * 6) return null;
+        const prevC = last.c;
+        bnd.bars.push({
+          t: nowBucket,
+          tc: nowBucket + tfMs - 1,
+          o: prevC,
+          h: Math.max(prevC, px),
+          l: Math.min(prevC, px),
+          c: px,
+          v: 0,
+          synthetic: true
+        });
+        if (bnd.bars.length > 900) bnd.bars.shift();
         return true;
       }
+      // Harga quote (Gold-API spot) dan candle (Yahoo COMEX GC=F) beda basis. Jika dicampur langsung,
+      // high/low candle live tercemar -> sweep C2 / CISD palsu. Kunci selisih basis sekali per bundle
+      // (saat quote pertama masuk) lalu koreksi semua tick berikutnya.
       if (Math.abs(px - last.c) / Math.max(last.c, 1) < 0.05) {
         last.c = px;
         if (px > last.h) last.h = px;
