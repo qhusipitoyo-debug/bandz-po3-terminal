@@ -1,1179 +1,2082 @@
 /**
- * Bandz Po3 Profiler — Interactive HiDPI Canvas Trading Chart
- * Renders live candlesticks, 3 right-side NY-anchored HTF candle lanes (FVG/VI/PSP/Countdown),
- * C1-C4 Po3 profile, T-Spot zones, CISD + 3m/5m MTF, STDV bands, diagonal SMT/SSMT,
- * PDH/PDL/Opens/HTF Liquidity, automated Po3 Orders & live Manual TradeDesk positions.
+ * Bandz Po3 Profiler Calibrated v6.0 — JavaScript Quantitative Engine
+ * Faithful bar-by-bar port of Bandz_Po3_Profiler_Calibrated.pine:
+ * - Multi-timeframe NY-anchored HTF Candle Cutter (3 lanes, FVG/VI, Midpoints, Sweeps, Countdown)
+ * - C1 (ACC) -> C2 (MANIP) -> C3 (DIST) -> C4 (CONT) sequence profiler + xC2 + Phantom-C2 filter
+ * - T-Spot zones (Close->range% & C2 open->wick%), displacement check & close-through invalidation
+ * - CISD (Standard / Sensitive + 3m/5m MTF aggregation) + STDV projections (-2/-2.5/-4/-4.5)
+ * - SMT & SSMT (90m / 6H quarters) + PSP (Precision Swing Point) multi-asset divergence
+ * - Entry FVGs (Displacement & T-Spot) + PDH/PDL/PD-EQ + Auto Session Opens + HTF Liquidity (BSL/SSL)
+ * - Calibrated Order State Machine (Entry / SL w/ ATR floor / TP1 w/ BE / TP2 / Expiry / Net R Stats)
  */
-(function (root) {
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory();
+  } else {
+    root.BandzPo3Engine = factory();
+  }
+}(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  class BandzPo3Chart {
-    constructor(canvas, opts = {}) {
-      this.canvas = canvas;
-      this.ctx = canvas.getContext('2d');
-      this.onPickPrice = opts.onPickPrice || null;
-      this.onCrosshair = opts.onCrosshair || null;
-
-      this.analysis = null;
-      this.manualOrders = [];
-      this.quote = null;
-      this.digits = 2;
-
-      // Viewport state
-      this.barWidth = 7.5;       // px per main chart bar slot
-      this.scrollOffset = 0;     // bars scrolled left from right-edge default
-      this.yZoom = 1.0;          // 1.0 = auto fit
-      this.yShift = 0;           // price units manual pan offset
-      this.autoScaleY = true;
-
-      // Pointer interaction state
-      this.hoverX = null;
-      this.hoverY = null;
-      this.isDragging = false;
-      this.isYDragging = false;
-      this.dragStartX = 0;
-      this.dragStartY = 0;
-      this.dragStartScroll = 0;
-      this.dragStartYZoom = 1;
-      this.pickMode = null; // null | 'entry' | 'sl' | 'tp1' | 'tp2'
-
-      // Computed frame geometry (updated every render)
-      this._geom = null;
-
-      this._bindEvents();
-      this._resizeObserver = new ResizeObserver(() => this.resize());
-      this._resizeObserver.observe(this.canvas.parentElement || this.canvas);
-      this.resize();
-    }
-
-    setPickMode(mode) {
-      this.pickMode = mode;
-      this.canvas.style.cursor = mode ? 'crosshair' : 'grab';
-      this.render();
-    }
-
-    resetView() {
-      this.barWidth = 7.5;
-      this.scrollOffset = 0;
-      this.yZoom = 1.0;
-      this.yShift = 0;
-      this.autoScaleY = true;
-      this.render();
-    }
-
-    zoomBy(factor) {
-      this.barWidth = Math.max(2.5, Math.min(28, this.barWidth * factor));
-      this.render();
-    }
-
-    setData({ analysis, manualOrders, quote, digits }) {
-      this.analysis = analysis;
-      this.manualOrders = Array.isArray(manualOrders) ? manualOrders : [];
-      this.quote = quote || null;
-      if (Number.isFinite(digits)) this.digits = digits;
-      this.render();
-    }
-
-    resize() {
-      const parent = this.canvas.parentElement;
-      if (!parent) return;
-      const rect = parent.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = Math.max(320, Math.floor(rect.width));
-      const h = Math.max(420, Math.floor(rect.height));
-      if (this.canvas.width !== w * dpr || this.canvas.height !== h * dpr) {
-        this.canvas.width = w * dpr;
-        this.canvas.height = h * dpr;
-        this.canvas.style.width = `${w}px`;
-        this.canvas.style.height = `${h}px`;
-      }
-      this.render();
-    }
-
-    _bindEvents() {
-      const c = this.canvas;
-      c.addEventListener('mousedown', e => {
-        const rect = c.getBoundingClientRect();
-        const x = e.clientX - rect.left;
-        const y = e.clientY - rect.top;
-        if (this.pickMode && this._geom && x < this._geom.plotRight) {
-          const price = this._yToPrice(y);
-          if (Number.isFinite(price) && this.onPickPrice) {
-            this.onPickPrice(this.pickMode, Number(price.toFixed(this.digits)));
-          }
-          this.setPickMode(null);
-          return;
-        }
-        if (this._geom && x >= this._geom.plotRight) {
-          this.isYDragging = true;
-          this.autoScaleY = false;
-          this.dragStartY = y;
-          this.dragStartYZoom = this.yZoom;
-          c.style.cursor = 'ns-resize';
-        } else {
-          this.isDragging = true;
-          this.dragStartX = x;
-          this.dragStartScroll = this.scrollOffset;
-          c.style.cursor = 'grabbing';
-        }
-      });
-
-      window.addEventListener('mousemove', e => {
-        const rect = c.getBoundingClientRect();
-        const x = e.clientX - rect.left;
-        const y = e.clientY - rect.top;
-        if (this.isDragging) {
-          const dx = x - this.dragStartX;
-          this.scrollOffset = Math.max(-20, Math.min(600, this.dragStartScroll + dx / this.barWidth));
-          this.render();
-          return;
-        }
-        if (this.isYDragging) {
-          const dy = y - this.dragStartY;
-          this.yZoom = Math.max(0.35, Math.min(4.0, this.dragStartYZoom * (1 + dy * 0.004)));
-          this.render();
-          return;
-        }
-        if (x >= 0 && x <= rect.width && y >= 0 && y <= rect.height) {
-          this.hoverX = x;
-          this.hoverY = y;
-          this.render();
-        }
-      });
-
-      window.addEventListener('mouseup', () => {
-        if (this.isDragging || this.isYDragging) {
-          this.isDragging = false;
-          this.isYDragging = false;
-          c.style.cursor = this.pickMode ? 'crosshair' : 'grab';
-        }
-      });
-
-      c.addEventListener('mouseleave', () => {
-        this.hoverX = null;
-        this.hoverY = null;
-        this.render();
-      });
-
-      c.addEventListener('dblclick', () => this.resetView());
-
-      c.addEventListener('wheel', e => {
-        e.preventDefault();
-        const factor = e.deltaY < 0 ? 1.12 : 0.89;
-        this.barWidth = Math.max(2.5, Math.min(28, this.barWidth * factor));
-        this.render();
-      }, { passive: false });
-    }
-
-    _yToPrice(y) {
-      if (!this._geom) return NaN;
-      const { plotTop, plotBot, minP, maxP } = this._geom;
-      const ratio = 1 - (y - plotTop) / Math.max(1, plotBot - plotTop);
-      return minP + ratio * (maxP - minP);
-    }
-
-    render() {
-      const ctx = this.ctx;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const W = this.canvas.width / dpr;
-      const H = this.canvas.height / dpr;
-      if (W <= 0 || H <= 0) return;
-
-      ctx.save();
-      ctx.scale(dpr, dpr);
-
-      // Background
-      ctx.fillStyle = '#040c13';
-      ctx.fillRect(0, 0, W, H);
-
-      // Subtle radial glow
-      const grad = ctx.createRadialGradient(W * 0.2, H * 0.15, 20, W * 0.2, H * 0.15, W * 0.65);
-      grad.addColorStop(0, 'rgba(20, 108, 138, 0.13)');
-      grad.addColorStop(1, 'rgba(4, 12, 19, 0)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, W, H);
-
-      const an = this.analysis;
-      if (!an || !Array.isArray(an.bars) || an.bars.length === 0) {
-        ctx.fillStyle = '#91aeb8';
-        ctx.font = '600 14px "DM Sans", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText('Memuat live market candles & Bandz Po3 Profiler...', W / 2, H / 2);
-        ctx.restore();
-        return;
-      }
-
-      const cfg = an.cfg;
-      const bars = an.bars;
-      const N = bars.length;
-      const digits = this.digits;
-      const fmt = v => Number.isFinite(v) ? v.toFixed(digits) : '–';
-
-      const padLeft = 10;
-      const padRight = 92; // Price axis width
-      const padTop = 36;
-      const padBot = 26;
-      const plotLeft = padLeft;
-      const plotRight = W - padRight;
-      const plotTop = padTop;
-      const plotBot = H - padBot;
-      const plotW = Math.max(100, plotRight - plotLeft);
-      const plotH = Math.max(100, plotBot - plotTop);
-
-      // Calculate HTF Lane Layout in virtual bar slots beyond (N - 1)
-      const htfActive = cfg.po3ShowCandles;
-      let htfReservedSlots = 0;
-      const laneSlots = [];
-      const laneGapEff = Math.max(2, Math.min(8, Math.round(cfg.poLaneGap * 0.55)));
-      const htfCandleSlot = Math.max(2, Math.min(4, cfg.poCandleW + 1.4));
-      if (htfActive) {
-        let cursor = Math.max(4, Math.min(14, cfg.poRightOffset));
-        for (let li = 0; li < an.poLanes.length; li++) {
-          const ln = an.poLanes[li];
-          if (ln.active && ln.candles.length > 0) {
-            laneSlots.push({ lane: ln, startOffset: cursor, slotW: htfCandleSlot });
-            cursor += ln.count * htfCandleSlot + laneGapEff;
-          }
-        }
-        htfReservedSlots = cursor + 6;
-      } else {
-        htfReservedSlots = 12;
-      }
-
-      // Compute visible slot mapping: barIndex 0..(N-1) + right-side reserved slots
-      const bw = this.barWidth;
-      const rightAnchorBar = (N - 1) + htfReservedSlots - this.scrollOffset;
-      const barToX = idx => plotRight - (rightAnchorBar - idx) * bw;
-      const xToBar = x => rightAnchorBar - (plotRight - x) / bw;
-
-      // Time-to-X helper (supports future timestamps beyond N-1)
-      const chartMs = (an.bars.length >= 2) ? Math.max(60000, an.bars[N - 1].t - an.bars[N - 2].t) : 300000;
-      const timeToX = tMs => {
-        if (!Number.isFinite(tMs)) return NaN;
-        if (tMs <= bars[0].t) {
-          return barToX(0 - (bars[0].t - tMs) / chartMs);
-        }
-        if (tMs >= bars[N - 1].t) {
-          return barToX((N - 1) + (tMs - bars[N - 1].t) / chartMs);
-        }
-        // Binary search in bars
-        let lo = 0, hi = N - 1;
-        while (lo <= hi) {
-          const mid = (lo + hi) >> 1;
-          if (bars[mid].t === tMs) return barToX(mid);
-          if (bars[mid].t < tMs) lo = mid + 1;
-          else hi = mid - 1;
-        }
-        const i0 = Math.max(0, hi);
-        const i1 = Math.min(N - 1, lo);
-        const spanT = bars[i1].t - bars[i0].t;
-        const frac = spanT > 0 ? (tMs - bars[i0].t) / spanT : 0;
-        return barToX(i0 + frac);
-      };
-
-      const visStartIdx = Math.max(0, Math.floor(xToBar(plotLeft)) - 2);
-      const visEndIdx = Math.min(N - 1, Math.ceil(xToBar(plotRight)) + 2);
-
-      // Determine Y price range across visible bars + active HTF lanes + visible orders/levels
-      let minP = Infinity, maxP = -Infinity;
-      for (let i = visStartIdx; i <= visEndIdx; i++) {
-        if (bars[i].l < minP) minP = bars[i].l;
-        if (bars[i].h > maxP) maxP = bars[i].h;
-      }
-      if (htfActive) {
-        for (const ls of laneSlots) {
-          for (const cd of ls.lane.candles) {
-            if (cd.l < minP) minP = cd.l;
-            if (cd.h > maxP) maxP = cd.h;
-          }
-        }
-      }
-      // Include active order levels & visible T-Spots
-      if (cfg.poOrdOn && an.displayOrder && an.displayOrder.status >= 0 && an.displayOrder.status <= 2) {
-        const od = an.displayOrder;
-        minP = Math.min(minP, od.sl, od.entry, od.tp1, od.tp2);
-        maxP = Math.max(maxP, od.sl, od.entry, od.tp1, od.tp2);
-      }
-      for (const mo of this.manualOrders) {
-        if (!['PENDING', 'OPEN', 'RUNNER'].includes(mo.status)) continue;
-        for (const lv of [mo.entry, mo.sl, mo.tp1, mo.tp2]) {
-          if (Number.isFinite(lv)) {
-            minP = Math.min(minP, lv);
-            maxP = Math.max(maxP, lv);
-          }
-        }
-      }
-      for (const rc of an.visibleRecs) {
-        if (rc.zone3) { minP = Math.min(minP, rc.zone3.bot); maxP = Math.max(maxP, rc.zone3.top); }
-        if (rc.zone4) { minP = Math.min(minP, rc.zone4.bot); maxP = Math.max(maxP, rc.zone4.top); }
-      }
-
-      if (!Number.isFinite(minP) || !Number.isFinite(maxP) || maxP <= minP) {
-        minP = an.lastPrice * 0.99;
-        maxP = an.lastPrice * 1.01;
-      }
-      const rawSpan = maxP - minP;
-      const midP = (maxP + minP) / 2;
-      const effSpan = (rawSpan * 1.24) / (this.autoScaleY ? 1.0 : this.yZoom);
-      minP = midP - effSpan / 2 + this.yShift;
-      maxP = midP + effSpan / 2 + this.yShift;
-
-      const priceToY = p => plotTop + plotH * (1 - (p - minP) / Math.max(1e-9, maxP - minP));
-
-      this._geom = { plotLeft, plotRight, plotTop, plotBot, minP, maxP, barToX, xToBar, priceToY, timeToX, visStartIdx, visEndIdx };
-
-      // ── Grid & Price Axis ──────────────────────────────────────────────────
-      const gridLines = 7;
-      ctx.font = '500 10.5px "JetBrains Mono", monospace';
-      for (let g = 0; g <= gridLines; g++) {
-        const y = plotTop + (plotH / gridLines) * g;
-        const p = maxP - ((maxP - minP) / gridLines) * g;
-        ctx.strokeStyle = 'rgba(92, 190, 214, 0.08)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(plotLeft, y);
-        ctx.lineTo(plotRight, y);
-        ctx.stroke();
-
-        ctx.fillStyle = '#7ea1ae';
-        ctx.textAlign = 'left';
-        ctx.fillText(fmt(p), plotRight + 8, y + 3.5);
-      }
-
-      // Clip plot area for chart primitives
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(plotLeft, plotTop, plotW, plotH);
-      ctx.clip();
-
-      // ── 1) Vertical Opens ──────────────────────────────────────────────────
-      if (cfg.po3ShowVOpen && an.poOpens.length > 0) {
-        ctx.save();
-        ctx.strokeStyle = 'rgba(130, 150, 160, 0.24)';
-        ctx.lineWidth = 1;
-        ctx.font = '600 9.5px "JetBrains Mono", monospace';
-        ctx.fillStyle = 'rgba(145, 174, 184, 0.78)';
-        ctx.textAlign = 'center';
-        for (const op of an.poOpens) {
-          const x = barToX(op.bar);
-          if (x < plotLeft || x > plotRight) continue;
-          ctx.beginPath();
-          ctx.moveTo(x, plotTop + 14);
-          ctx.lineTo(x, plotBot);
-          ctx.stroke();
-          if (cfg.poVOpenLabel) {
-            ctx.fillText(an.helpers.formatTzTime(op.time, 'HH:mm'), x, plotTop + 11);
-          }
-        }
-        ctx.restore();
-      }
-
-      // ── 2) Key Levels & Opens + HTF Liquidity ──────────────────────────────
-      const lvlEndX = Math.min(plotRight - 4, barToX((N - 1) + 2));
-      const placedLblY = [];
-      const decollideY = (xRef, y0) => {
-        let y = y0;
-        for (let k = 0; k < 6; k++) {
-          if (!placedLblY.some(p => Math.abs(p.x - xRef) < 60 && Math.abs(p.y - y) < 11)) break;
-          y += 11;
-        }
-        placedLblY.push({ x: xRef, y });
-        return y;
-      };
-      if (cfg.po3ShowLevels && an.levels) {
-        const lv = an.levels;
-        const drawLevel = (tStart, price, label, color, dash = []) => {
-          if (!Number.isFinite(price)) return;
-          const y = priceToY(price);
-          if (y < plotTop || y > plotBot) return;
-          const x1 = Math.max(plotLeft, Number.isFinite(tStart) ? timeToX(tStart) : plotLeft);
-          const x2 = Math.max(x1 + 20, lvlEndX);
-          ctx.save();
-          ctx.strokeStyle = color;
-          ctx.lineWidth = 1;
-          ctx.setLineDash(dash);
-          ctx.beginPath();
-          ctx.moveTo(x1, y);
-          ctx.lineTo(x2, y);
-          ctx.stroke();
-          ctx.setLineDash([]);
-          ctx.fillStyle = color;
-          ctx.font = '700 9px "JetBrains Mono", monospace';
-          ctx.textAlign = 'right';
-          const ly = decollideY(x2, y - 3);
-          ctx.fillText(label, x2 - 2, ly);
-          ctx.restore();
-        };
-
-        if (cfg.poKeyPd) {
-          drawLevel(lv.pdhT, lv.pdh, 'PDH', 'rgba(160, 200, 220, 0.65)');
-          drawLevel(lv.pdlT, lv.pdl, 'PDL', 'rgba(160, 200, 220, 0.65)');
-        }
-        if (cfg.poKeyEq && Number.isFinite(lv.pdEq)) {
-          drawLevel(lv.dayOpenT, lv.pdEq, 'PD-EQ', 'rgba(145, 174, 184, 0.55)', [4, 4]);
-        }
-        if (cfg.poKeyDay && Number.isFinite(lv.dayOpen)) {
-          drawLevel(lv.dayOpenT, lv.dayOpen, `Daily Open · ${an.helpers.formatTzTime(lv.dayOpenT, 'HH:mm')}`, 'rgba(93, 183, 232, 0.72)', [2, 3]);
-        }
-        if (cfg.poKeyWk && Number.isFinite(lv.wkOpen) && lv.wkOpenT !== lv.dayOpenT) {
-          drawLevel(lv.wkOpenT, lv.wkOpen, 'Weekly Open', 'rgba(93, 183, 232, 0.55)', [5, 4]);
-        }
-        for (const co of lv.customOpens) {
-          drawLevel(co.time, co.price, co.label, 'rgba(145, 174, 184, 0.45)', [2, 3]);
-        }
-        if (cfg.poHOpen && Number.isFinite(lv.srcOpenPrice)) {
-          drawLevel(lv.srcOpenTime, lv.srcOpenPrice, an.helpers.formatTzTime(lv.srcOpenTime, 'HH:mm'), 'rgba(242, 184, 75, 0.65)', [2, 3]);
-        }
-      }
-
-      // HTF Liquidity (BSL / SSL)
-      if (cfg.po3ShowLiq && an.poLiqs.length > 0) {
-        const liqCnt = [0, 0, 0, 0, 0, 0];
-        for (let qi = an.poLiqs.length - 1; qi >= 0; qi--) {
-          const q = an.poLiqs[qi];
-          const lq = an.poLanes[q.lane - 1];
-          const slotQ = (q.lane - 1) * 2 + (q.hi ? 0 : 1);
-          if (lq && lq.active && liqCnt[slotQ] < cfg.poLiqKeep) {
-            liqCnt[slotQ] += 1;
-            const swept = Number.isFinite(q.sweptT);
-            const x1 = Math.max(plotLeft, timeToX(q.t));
-            const x2 = swept ? timeToX(q.sweptT) : lvlEndX;
-            const y = priceToY(q.level);
-            if (x2 > x1 && y >= plotTop && y <= plotBot) {
-              ctx.save();
-              ctx.strokeStyle = swept ? 'rgba(130, 160, 175, 0.25)' : 'rgba(160, 195, 210, 0.58)';
-              ctx.lineWidth = 1;
-              ctx.beginPath();
-              ctx.moveTo(x1, y);
-              ctx.lineTo(x2, y);
-              ctx.stroke();
-              ctx.fillStyle = swept ? 'rgba(130, 160, 175, 0.42)' : 'rgba(180, 215, 230, 0.85)';
-              ctx.font = '700 9px "JetBrains Mono", monospace';
-              ctx.textAlign = 'right';
-              const ly = decollideY(x2, y - 3);
-              ctx.fillText(`${lq.tfLabel}${q.hi ? ' BSL' : ' SSL'}`, x2 - 2, ly);
-              ctx.restore();
-            }
-          }
-        }
-      }
-
-      // ── 3) Entry FVGs ──────────────────────────────────────────────────────
-      if (cfg.po3ShowEFvg && an.poEFvgs.length > 0) {
-        for (const f of an.poEFvgs) {
-          const x1 = timeToX(f.t1);
-          const x2 = Math.min(plotRight, timeToX(f.endT));
-          const y1 = priceToY(f.top);
-          const y2 = priceToY(f.bot);
-          if (x2 > x1) {
-            ctx.save();
-            ctx.fillStyle = f.bull ? 'rgba(33, 150, 243, 0.16)' : 'rgba(224, 82, 82, 0.16)';
-            ctx.fillRect(x1, y1, x2 - x1, Math.max(2, y2 - y1));
-            ctx.fillStyle = f.bull ? 'rgba(93, 183, 232, 0.85)' : 'rgba(255, 100, 125, 0.85)';
-            ctx.font = '700 9px "JetBrains Mono", monospace';
-            ctx.textAlign = 'right';
-            ctx.fillText(f.disp ? 'FVG' : 'T-Spot FVG', x2 - 4, (y1 + y2) / 2 + 3);
-            ctx.restore();
-          }
-        }
-      }
-
-      // ── 4) Po3 Profile (T-Spot boxes, C1 Sweep Line, STDV, Sequence CISD) ──
-      const liveEndT = (an.poSrcOk && an.poLanes[an.poSrcNo - 1] && an.poLanes[an.poSrcNo - 1].timer && Number.isFinite(an.poLanes[an.poSrcNo - 1].timer.closeT))
-        ? an.poLanes[an.poSrcNo - 1].timer.closeT
-        : (an.lastTime + chartMs * 16);
-
-      if (cfg.po3ShowProfile && an.poSrcOk) {
-        let stdvDone = false;
-        for (const rc of an.visibleRecs) {
-          const bear = rc.side === -1;
-          const spotFill = cfg.poTSpotDir
-            ? (bear ? 'rgba(255, 152, 0, 0.15)' : 'rgba(24, 209, 154, 0.15)')
-            : 'rgba(130, 145, 150, 0.14)';
-          const spotBorder = cfg.poTSpotDir
-            ? (bear ? 'rgba(255, 152, 0, 0.45)' : 'rgba(24, 209, 154, 0.45)')
-            : 'rgba(130, 145, 150, 0.4)';
-
-          // C1 Sweep Line
-          if (cfg.poSweepLine && Number.isFinite(rc.c1ExtBar)) {
-            const x1 = barToX(rc.c1ExtBar);
-            const xe = rc.maxPhase >= 3 && Number.isFinite(rc.c3StartBar) ? rc.c3StartBar : (N - 1);
-            const x2 = barToX(Math.max(xe, rc.c1ExtBar + 1));
-            const y = priceToY(rc.c1Level);
-            ctx.save();
-            ctx.strokeStyle = 'rgba(145, 174, 184, 0.65)';
-            ctx.lineWidth = 1.2;
-            ctx.beginPath();
-            ctx.moveTo(x1, y);
-            ctx.lineTo(x2, y);
-            ctx.stroke();
-            ctx.restore();
-          }
-
-          // C3 T-Spot Box
-          const spotStale = cfg.poSpotStrict !== 'Open';
-          if (cfg.po3ShowTSpot && rc.spotPass && !(spotStale && rc.spot3Dead) && rc.maxPhase >= 3 && rc.zone3) {
-            const keep3 = rc.maxPhase < 4 || cfg.poLeaveC3;
-            const end3 = rc.maxPhase >= 4 && Number.isFinite(rc.c4StartTime) ? rc.c4StartTime : (rc.alive || !Number.isFinite(rc.endTime) ? liveEndT : rc.endTime);
-            if (keep3 && end3 > rc.c3StartTime) {
-              const x1 = timeToX(rc.c3StartTime);
-              const x2 = Math.min(plotRight, timeToX(end3));
-              const y1 = priceToY(rc.zone3.top);
-              const y2 = priceToY(rc.zone3.bot);
-              ctx.save();
-              ctx.fillStyle = spotFill;
-              ctx.strokeStyle = spotBorder;
-              ctx.lineWidth = 1;
-              ctx.fillRect(x1, y1, Math.max(4, x2 - x1), Math.max(2, y2 - y1));
-              ctx.strokeRect(x1, y1, Math.max(4, x2 - x1), Math.max(2, y2 - y1));
-              if (cfg.poChartLabels) {
-                ctx.fillStyle = bear ? '#f2b84b' : '#18d19a';
-                ctx.font = '700 9.5px "JetBrains Mono", monospace';
-                ctx.textAlign = 'right';
-                ctx.fillText(an.helpers.poPhaseTag('C3'), x2 - 4, bear ? y1 - 4 : y2 + 11);
-              }
-              ctx.restore();
-            }
-          }
-
-          // C4 T-Spot Box
-          if (cfg.po3ShowTSpot && rc.spotPass && !(spotStale && rc.spot4Dead) && rc.maxPhase >= 4 && rc.zone4) {
-            const end4 = rc.alive || !Number.isFinite(rc.endTime) ? liveEndT : rc.endTime;
-            if (end4 > rc.c4StartTime) {
-              const x1 = timeToX(rc.c4StartTime);
-              const x2 = Math.min(plotRight, timeToX(end4));
-              const y1 = priceToY(rc.zone4.top);
-              const y2 = priceToY(rc.zone4.bot);
-              ctx.save();
-              ctx.fillStyle = spotFill;
-              ctx.strokeStyle = spotBorder;
-              ctx.lineWidth = 1;
-              ctx.fillRect(x1, y1, Math.max(4, x2 - x1), Math.max(2, y2 - y1));
-              ctx.strokeRect(x1, y1, Math.max(4, x2 - x1), Math.max(2, y2 - y1));
-              if (cfg.poChartLabels) {
-                ctx.fillStyle = bear ? '#f2b84b' : '#18d19a';
-                ctx.font = '700 9.5px "JetBrains Mono", monospace';
-                ctx.textAlign = 'right';
-                ctx.fillText(an.helpers.poPhaseTag('C4'), x2 - 4, bear ? y1 - 4 : y2 + 11);
-              }
-              ctx.restore();
-            }
-          }
-
-          // C1 / C2 chart labels
-          if (cfg.poChartLabels && Number.isFinite(rc.c1ExtBar) && Number.isFinite(rc.c2ExtBar)) {
-            ctx.save();
-            ctx.font = '700 10px "DM Sans", sans-serif';
-            ctx.textAlign = 'center';
-            ctx.fillStyle = '#91aeb8';
-            ctx.fillText(an.helpers.poPhaseTag('C1'), barToX(rc.c1ExtBar), priceToY(rc.c1Level) + (bear ? -7 : 13));
-            ctx.fillStyle = bear ? '#ff647d' : '#27d5e0';
-            const c2Tag = an.helpers.poPhaseTag(rc.twoSided ? 'xC2' : 'C2') + (rc.psp && cfg.po3ShowPsp ? ' PSP' : '');
-            ctx.fillText(c2Tag, barToX(rc.c2ExtBar), priceToY(rc.c2Wick) + (bear ? -7 : 13));
-            ctx.restore();
-          }
-
-          // Sequence CISD lines (Chart + 3m + 5m)
-          if (cfg.po3ShowCisd && cfg.poCisdScope === 'Sequence only' && Array.isArray(rc.mcBar)) {
-            for (let k = 0; k < 3; k++) {
-              const mb = rc.mcBar[k];
-              if (Number.isFinite(mb) && (k === 0 || cfg.po3ShowMtfCisd)) {
-                const ml = rc.mcLvl[k];
-                const x1 = barToX(rc.mcStart[k]);
-                const x2 = barToX(mb + 3);
-                const y = priceToY(ml);
-                ctx.save();
-                ctx.strokeStyle = bear ? (k === 0 ? '#ff647d' : 'rgba(255,100,125,0.6)') : (k === 0 ? '#27d5e0' : 'rgba(39,213,224,0.6)');
-                ctx.lineWidth = k === 0 ? 2 : 1.2;
-                ctx.beginPath();
-                ctx.moveTo(x1, y);
-                ctx.lineTo(x2, y);
-                ctx.stroke();
-                if (k > 0) {
-                  ctx.fillStyle = bear ? '#ff647d' : '#27d5e0';
-                  ctx.font = '700 9px "JetBrains Mono", monospace';
-                  ctx.textAlign = 'left';
-                  ctx.fillText(k === 1 ? '3m' : '5m', x2 + 3, y + 3);
-                }
-                ctx.restore();
-              }
-            }
-          }
-
-          // STDV Projection (on newest sequence with CISD)
-          if (cfg.po3ShowStdv && !stdvDone && !Number.isNaN(rc.cisdBar) && rc.stdvLevels.length > 0) {
-            stdvDone = true;
-            const done = !rc.alive || Number.isFinite(rc.cisdBrokeT);
-            const stopT = Number.isFinite(rc.cisdBrokeT) ? rc.cisdBrokeT : (!rc.alive && Number.isFinite(rc.endTime) ? rc.endTime : an.lastTime + chartMs * 3);
-            const x1 = timeToX(rc.cisdTime);
-            const x2 = Math.max(timeToX(stopT), x1 + bw * 2);
-            const col = done ? 'rgba(145, 174, 184, 0.35)' : 'rgba(180, 210, 225, 0.65)';
-
-            ctx.save();
-            if (cfg.poStdvLeg) {
-              ctx.strokeStyle = done ? 'rgba(145,174,184,0.25)' : 'rgba(145,174,184,0.5)';
-              ctx.lineWidth = 1;
-              ctx.setLineDash([3, 3]);
-              ctx.beginPath();
-              ctx.moveTo(barToX(rc.cisdStartBar), priceToY(rc.cisdLevel));
-              ctx.lineTo(barToX(rc.c2ExtBar), priceToY(rc.c2Wick));
-              ctx.stroke();
-              ctx.setLineDash([]);
-            }
-            if (cfg.poStdvFill && rc.stdvLevels.length >= 2) {
-              for (let si = 0; si <= rc.stdvLevels.length - 2; si += 2) {
-                const ya = priceToY(rc.stdvLevels[si].price);
-                const yb = priceToY(rc.stdvLevels[si + 1].price);
-                ctx.fillStyle = done ? 'rgba(92, 190, 214, 0.04)' : 'rgba(92, 190, 214, 0.09)';
-                ctx.fillRect(x1, Math.min(ya, yb), x2 - x1, Math.abs(yb - ya));
-              }
-            }
-            ctx.strokeStyle = col;
-            ctx.fillStyle = col;
-            ctx.lineWidth = 1;
-            ctx.font = '600 9px "JetBrains Mono", monospace';
-            ctx.textAlign = 'left';
-            for (const sl of rc.stdvLevels) {
-              const y = priceToY(sl.price);
-              ctx.beginPath();
-              ctx.moveTo(x1, y);
-              ctx.lineTo(x2, y);
-              ctx.stroke();
-              const txt = `${sl.d}${cfg.poStdvPrice ? `  ${fmt(sl.price)}` : ''}`;
-              ctx.fillText(txt, x2 + 4, y + 3);
-            }
-            ctx.restore();
-          }
-        }
-      }
-
-      // All CISDs when scope == 'All'
-      if (cfg.po3ShowCisd && cfg.poCisdScope === 'All') {
-        for (const cz of an.poCisds) {
-          const y = priceToY(cz.level);
-          ctx.save();
-          ctx.strokeStyle = cz.bull ? '#27d5e0' : '#ff647d';
-          ctx.lineWidth = 1.6;
-          ctx.beginPath();
-          ctx.moveTo(barToX(cz.startBar), y);
-          ctx.lineTo(barToX(cz.confirmBar + 3), y);
-          ctx.stroke();
-          ctx.restore();
-        }
-      }
-
-      // ── 5) Main Chart Candlesticks ─────────────────────────────────────────
-      const cBodyW = Math.max(1.5, Math.min(18, bw * 0.68));
-      for (let i = visStartIdx; i <= visEndIdx; i++) {
-        const b = bars[i];
-        const x = barToX(i);
-        const bull = b.c >= b.o;
-        const col = bull ? '#18d19a' : '#ff647d';
-        const yH = priceToY(b.h);
-        const yL = priceToY(b.l);
-        const yO = priceToY(b.o);
-        const yC = priceToY(b.c);
-        const top = Math.min(yO, yC);
-        const bodyH = Math.max(1.5, Math.abs(yC - yO));
-
-        ctx.strokeStyle = col;
-        ctx.lineWidth = 1.1;
-        ctx.beginPath();
-        ctx.moveTo(x, yH);
-        ctx.lineTo(x, yL);
-        ctx.stroke();
-
-        ctx.fillStyle = col;
-        ctx.fillRect(x - cBodyW / 2, top, cBodyW, bodyH);
-      }
-
-      // ── 6) SMT / SSMT Diagonal Chart Lines ─────────────────────────────────
-      if (cfg.po3ShowSmt && cfg.poSmtChart && an.poSmtMarks.length > 0) {
-        const nm = an.poSmtMarks.length;
-        const rngS = Math.max(rawSpan, an.cfg.mintick * 20);
-        for (let mi = 0; mi < nm; mi++) {
-          const sc = an.poSmtMarks[mi];
-          if (sc.refBar < sc.curBar) {
-            const x1 = barToX(sc.refBar), y1 = priceToY(sc.refLevel);
-            const x2 = barToX(sc.curBar), y2 = priceToY(sc.curLevel);
-            const col = sc.dir === -1 ? 'rgba(255, 100, 125, 0.85)' : 'rgba(99, 154, 242, 0.9)';
-            ctx.save();
-            ctx.strokeStyle = col;
-            ctx.lineWidth = 1.4;
-            if (sc.ssmt) ctx.setLineDash([4, 3]);
-            ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x2, y2);
-            ctx.stroke();
-            ctx.setLineDash([]);
-            if (cfg.poSmtDots) {
-              ctx.fillStyle = 'rgba(180, 210, 225, 0.65)';
-              ctx.beginPath();
-              ctx.arc(x1, y1, 2.5, 0, Math.PI * 2);
-              ctx.fill();
-            }
-            if (cfg.po3ShowSmtLbl && cfg.poSmtLabels !== 'Off') {
-              let rank = 0;
-              const myEnd = sc.dir === -1 ? Math.max(sc.refLevel, sc.curLevel) : Math.min(sc.refLevel, sc.curLevel);
-              for (let mj = 0; mj < nm; mj++) {
-                if (mj === mi) continue;
-                const so = an.poSmtMarks[mj];
-                if (so.refBar >= so.curBar) continue;
-                const otherEnd = so.dir === -1 ? Math.max(so.refLevel, so.curLevel) : Math.min(so.refLevel, so.curLevel);
-                const shares = so.dir === sc.dir && Math.abs(otherEnd - myEnd) <= rngS * 0.14;
-                if (shares && (so.lane < sc.lane || (so.lane === sc.lane && mj < mi))) rank += 1;
-              }
-              const sl = an.poSmtLanes[sc.lane - 1];
-              const tfTxt = (sc.ssmt ? 'ssmt ' : '') + (sl ? window.BandzPo3Engine.tfLogo(sl.tf) : '');
-              const txt = cfg.poSmtLabels === 'HTF' || !sc.who ? tfTxt : cfg.poSmtLabels === 'Assets' ? sc.who : `${tfTxt}/${sc.who}`;
-              ctx.fillStyle = col;
-              ctx.font = '700 9.5px "JetBrains Mono", monospace';
-              ctx.textAlign = 'center';
-              const ly = (y1 + y2) / 2 + (sc.dir === -1 ? -6 - rank * 12 : 12 + rank * 12);
-              ctx.fillText(txt, (x1 + x2) / 2, ly);
-            }
-            ctx.restore();
-          }
-        }
-      }
-
-      // ── 7) Signal Bar Markers (CISD / C3 / C4) ─────────────────────────────
-      if (cfg.poSigMarks && an.signalMarkers.length > 0) {
-        ctx.save();
-        ctx.font = '800 9px "JetBrains Mono", monospace';
-        ctx.textAlign = 'center';
-        for (const sm of an.signalMarkers) {
-          if (sm.bar < visStartIdx || sm.bar > visEndIdx) continue;
-          const b = bars[sm.bar];
-          const x = barToX(sm.bar);
-          const bull = sm.side === 1;
-          const y = bull ? priceToY(b.l) + 13 : priceToY(b.h) - 10;
-          ctx.fillStyle = bull ? '#18d19a' : '#ff647d';
-          ctx.fillText(`${bull ? '▲' : '▼'} ${sm.kind}`, x, y);
-        }
-        ctx.restore();
-      }
-
-      // ── 8) Automated Po3 Orders Overlay ────────────────────────────────────
-      if (cfg.poOrdOn && an.poTrades.length > 0) {
-        const closedStatuses = new Set([3, 4, -1]);
-        let shown = 0;
-        for (let i = an.poTrades.length - 1; i >= 0 && shown < cfg.poOrdKeep; i--) {
-          const t = an.poTrades[i];
-          const isClosed = closedStatuses.has(t.status);
-          const skip = t.status === -2 || (isClosed && (cfg.poOrdHideClosed || cfg.poChartLiveOnly));
-          if (skip) continue;
-          shown += 1;
-
-          const x1 = timeToX(Number.isFinite(t.fillTime) ? t.fillTime : t.sigTime);
-          const pendEnd = t.status === 0 && Number.isFinite(t.expT)
-            ? Math.min(t.expT, an.lastTime + chartMs * Math.max(cfg.poOrdExtend, 10))
-            : an.lastTime + chartMs * cfg.poOrdExtend;
-          const x2 = Math.min(plotRight - 4, timeToX(isClosed ? (t.endTime + chartMs * 2) : pendEnd));
-
-          if (x2 > x1) {
-            const yE = priceToY(t.entry);
-            const ySL = priceToY(t.sl);
-            const yTP1 = priceToY(t.tp1);
-            const yTP2 = priceToY(t.tp2);
-            const alpha = isClosed ? 0.35 : 0.92;
-            const risk = Math.abs(t.entry - t.sl);
-            const rr1 = risk > 0 ? Math.abs(t.tp1 - t.entry) / risk : 0;
-            const rr2 = risk > 0 ? Math.abs(t.tp2 - t.entry) / risk : 0;
-
-            ctx.save();
-            // SL Zone fill
-            ctx.fillStyle = isClosed ? 'rgba(255,100,125,0.04)' : 'rgba(255,100,125,0.12)';
-            ctx.fillRect(x1, Math.min(yE, ySL), x2 - x1, Math.abs(ySL - yE));
-            // TP Zone fill
-            ctx.fillStyle = isClosed ? 'rgba(24,209,154,0.04)' : 'rgba(24,209,154,0.12)';
-            ctx.fillRect(x1, Math.min(yE, yTP2), x2 - x1, Math.abs(yTP2 - yE));
-
-            // Lines
-            const drawOrdLine = (y, color, lw, dash = []) => {
-              ctx.strokeStyle = color;
-              ctx.lineWidth = lw;
-              ctx.setLineDash(dash);
-              ctx.beginPath();
-              ctx.moveTo(x1, y);
-              ctx.lineTo(x2, y);
-              ctx.stroke();
-              ctx.setLineDash([]);
-            };
-            drawOrdLine(yE, `rgba(93, 183, 232, ${alpha})`, 1.8);
-            drawOrdLine(ySL, `rgba(255, 100, 125, ${alpha})`, 1.8);
-            drawOrdLine(yTP1, `rgba(24, 209, 154, ${alpha})`, 1.2, [4, 4]);
-            drawOrdLine(yTP2, `rgba(24, 209, 154, ${alpha})`, 1.8);
-
-            // Right-side tags
-            ctx.font = '700 9.5px "JetBrains Mono", monospace';
-            ctx.textAlign = 'left';
-            ctx.fillStyle = `rgba(93, 183, 232, ${alpha})`;
-            ctx.fillText(`PO3 ENTRY ${fmt(t.entry)} [${an.helpers.poOrdStatusTxt(t)}]`, x2 + 4, yE + 3);
-            ctx.fillStyle = `rgba(255, 100, 125, ${alpha})`;
-            ctx.fillText(`SL ${fmt(t.sl)}`, x2 + 4, ySL + 3);
-            ctx.fillStyle = `rgba(24, 209, 154, ${alpha})`;
-            ctx.fillText(`TP1 ${fmt(t.tp1)} · ${rr1.toFixed(1)}R`, x2 + 4, yTP1 + 3);
-            ctx.fillText(`TP2 ${fmt(t.tp2)} · ${rr2.toFixed(1)}R`, x2 + 4, yTP2 + 3);
-            ctx.restore();
-          }
-        }
-      }
-
-      // ── 9) Manual TradeDesk Active Orders Overlay ──────────────────────────
-      for (const mo of this.manualOrders) {
-        if (!['PENDING', 'OPEN', 'RUNNER'].includes(mo.status)) continue;
-        const isBuy = mo.side === 'BUY';
-        const x1 = Math.max(plotLeft, Math.min(timeToX(mo.filledAt || mo.createdAt), barToX(N - 2)));
-        const x2 = Math.min(plotRight - 4, barToX((N - 1) + 2));
-        const drawManLine = (px, color, label, dash = []) => {
-          if (!Number.isFinite(px)) return;
-          const y = priceToY(px);
-          ctx.save();
-          ctx.font = '800 9.5px "JetBrains Mono", monospace';
-          ctx.strokeStyle = color;
-          ctx.lineWidth = 1.8;
-          ctx.setLineDash(dash);
-          ctx.beginPath();
-          ctx.moveTo(x1, y);
-          ctx.lineTo(x2, y);
-          ctx.stroke();
-          ctx.setLineDash([]);
-          const tw = ctx.measureText(label).width + 10;
-          const lx = Math.max(plotLeft + 4, Math.min(x1, x2 - tw - 4));
-          ctx.fillStyle = 'rgba(4, 15, 24, 0.92)';
-          ctx.fillRect(lx, y - 9, tw, 16);
-          ctx.strokeStyle = color;
-          ctx.lineWidth = 1;
-          ctx.strokeRect(lx, y - 9, tw, 16);
-          ctx.fillStyle = color;
-          ctx.textAlign = 'left';
-          ctx.fillText(label, lx + 5, y + 2.5);
-          ctx.restore();
-        };
-        const pnlTxt = mo.status === 'PENDING'
-          ? 'PENDING'
-          : `${(mo.unrealizedPnl || 0) >= 0 ? '+' : ''}$${(mo.unrealizedPnl || 0).toFixed(2)}`;
-        drawManLine(mo.entry, isBuy ? '#27d5e0' : '#f2b84b', `${mo.id} ${mo.side} ${fmt(mo.entry)} [${pnlTxt}]`);
-        drawManLine(mo.sl, '#ff647d', `MANUAL SL ${fmt(mo.sl)}`, [5, 3]);
-        drawManLine(mo.tp1, '#18d19a', `MANUAL TP1 ${fmt(mo.tp1)}`, [3, 3]);
-        drawManLine(mo.tp2, '#18d19a', `MANUAL TP2 ${fmt(mo.tp2)}`, [6, 3]);
-      }
-
-      // ── 10) Right-Side 3 HTF Candle Lanes ──────────────────────────────────
-      if (htfActive && laneSlots.length > 0) {
-        const laneTopY = plotTop + 26;
-        const laneBotY = plotBot - 22;
-        for (let li = 0; li < laneSlots.length; li++) {
-          const ls = laneSlots[li];
-          const ln = ls.lane;
-          const n = ln.candles.length;
-          const slotPx = ls.slotW * bw;
-          const bodyPx = Math.max(3, slotPx * 0.72);
-          const laneStartBar = (N - 1) + ls.startOffset;
-
-          // Divider
-          if (cfg.poDivider && li > 0) {
-            const dx = barToX(laneStartBar - laneGapEff * 0.5);
-            ctx.save();
-            ctx.strokeStyle = 'rgba(145, 174, 184, 0.28)';
-            ctx.setLineDash([2, 3]);
-            ctx.beginPath();
-            ctx.moveTo(dx, laneTopY);
-            ctx.lineTo(dx, laneBotY);
-            ctx.stroke();
-            ctx.restore();
-          }
-
-          let hiIdx = 0, loIdx = 0;
-          for (let idx = 0; idx < n; idx++) {
-            const cd = ln.candles[idx];
-            if (cd.h > ln.candles[hiIdx].h) hiIdx = idx;
-            if (cd.l < ln.candles[loIdx].l) loIdx = idx;
-
-            const k = ln.count - n + idx;
-            const cx = barToX(laneStartBar + k * ls.slotW + ls.slotW * 0.5);
-            const cdir = cd.c > cd.o ? 1 : cd.c < cd.o ? -1 : 0;
-            const yH = priceToY(cd.h), yL = priceToY(cd.l);
-            const yTop = priceToY(Math.max(cd.o, cd.c));
-            const yBot = priceToY(Math.min(cd.o, cd.c));
-            const bh = Math.max(2, yBot - yTop);
-
-            // Wick
-            ctx.strokeStyle = 'rgba(205, 228, 238, 0.7)';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.moveTo(cx, yH);
-            ctx.lineTo(cx, yL);
-            ctx.stroke();
-
-            // Body (PSP highlight or standard dark/light)
-            let fillC = cdir === 1 ? 'rgba(238, 250, 255, 0.88)' : cdir === -1 ? 'rgba(12, 28, 40, 0.92)' : '#6b7d87';
-            let edgeC = cdir === 1 ? 'rgba(24, 209, 154, 0.65)' : 'rgba(255, 100, 125, 0.55)';
-            if (cd.isPsp) {
-              fillC = cdir === 1 ? 'rgba(39, 213, 224, 0.45)' : 'rgba(255, 100, 125, 0.45)';
-              edgeC = cdir === 1 ? '#27d5e0' : '#ff647d';
-            }
-            ctx.fillStyle = fillC;
-            ctx.strokeStyle = edgeC;
-            ctx.lineWidth = 1;
-            ctx.fillRect(cx - bodyPx / 2, yTop, bodyPx, bh);
-            ctx.strokeRect(cx - bodyPx / 2, yTop, bodyPx, bh);
-
-            // Midpoint dashed
-            if (cfg.poMidpoint && idx < n - 1) {
-              const ym = priceToY((cd.h + cd.l) / 2);
-              ctx.save();
-              ctx.strokeStyle = 'rgba(145, 174, 184, 0.45)';
-              ctx.setLineDash([2, 2]);
-              ctx.beginPath();
-              ctx.moveTo(cx - bodyPx / 2, ym);
-              ctx.lineTo(cx + bodyPx / 2 + 5, ym);
-              ctx.stroke();
-              ctx.restore();
-            }
-
-            // Sweep lines
-            if (cfg.poHtfSweep && idx >= 1) {
-              const prev = ln.candles[idx - 1];
-              const pmx = barToX(laneStartBar + (k - 1) * ls.slotW + ls.slotW * 0.5);
-              ctx.strokeStyle = 'rgba(145, 174, 184, 0.55)';
-              ctx.lineWidth = 1;
-              if (cd.h > prev.h) {
-                const yh = priceToY(prev.h);
-                ctx.beginPath(); ctx.moveTo(pmx, yh); ctx.lineTo(cx, yh); ctx.stroke();
-              }
-              if (cd.l < prev.l) {
-                const yl = priceToY(prev.l);
-                ctx.beginPath(); ctx.moveTo(pmx, yl); ctx.lineTo(cx, yl); ctx.stroke();
-              }
-            }
-
-            // HTF FVG & VI
-            if (cfg.po3ShowImb && idx >= 1) {
-              const p = ln.candles[idx - 1];
-              const lxp = barToX(laneStartBar + (k - 1) * ls.slotW);
-              const rxc = cx + bodyPx / 2;
-              if (cfg.poFvgOn && idx >= 2) {
-                const a = ln.candles[idx - 2];
-                if (cd.l > a.h) {
-                  ctx.fillStyle = 'rgba(180, 205, 215, 0.12)';
-                  ctx.fillRect(lxp, priceToY(cd.l), rxc - lxp, priceToY(a.h) - priceToY(cd.l));
-                } else if (cd.h < a.l) {
-                  ctx.fillStyle = 'rgba(180, 205, 215, 0.12)';
-                  ctx.fillRect(lxp, priceToY(a.l), rxc - lxp, priceToY(cd.h) - priceToY(a.l));
-                }
-              }
-              if (cfg.poViOn) {
-                const pTop = Math.max(p.o, p.c), pBot = Math.min(p.o, p.c);
-                const cTop = Math.max(cd.o, cd.c), cBot = Math.min(cd.o, cd.c);
-                if (cBot > pTop && cd.l <= p.h) {
-                  ctx.fillStyle = 'rgba(39, 213, 224, 0.14)';
-                  ctx.fillRect(lxp + bodyPx * 0.4, priceToY(cBot), rxc - (lxp + bodyPx * 0.4), priceToY(pTop) - priceToY(cBot));
-                } else if (cTop < pBot && cd.h >= p.l) {
-                  ctx.fillStyle = 'rgba(39, 213, 224, 0.14)';
-                  ctx.fillRect(lxp + bodyPx * 0.4, priceToY(pBot), rxc - (lxp + bodyPx * 0.4), priceToY(cTop) - priceToY(pBot));
-                }
-              }
-            }
-          }
-
-          // Profile lane C1-C4 labels on HTF candles
-          if (ln.isSrc && cfg.po3ShowProfile && an.poDisp.side !== 0 && cfg.poLabelMode !== 'Off') {
-            const abv = an.poDisp.side === -1;
-            const csAll = an.poSrcNo > 0 ? an.poLanes[an.poSrcNo - 1].candles : [];
-            // Match by startTime against csAll
-            const findIdx = sBar => ln.candles.findIndex(c => c.startBar === sBar);
-            const srcRec = an.poDispRec;
-            if (srcRec) {
-              const tags = [
-                { sBar: srcRec.c1StartBar, tag: 'C1', accent: false },
-                { sBar: srcRec.c2StartBar, tag: srcRec.twoSided ? 'xC2' : 'C2', accent: true },
-                { sBar: srcRec.c3StartBar, tag: 'C3', accent: true }
-              ];
-              for (const tg of tags) {
-                if (!Number.isFinite(tg.sBar)) continue;
-                const idx = findIdx(tg.sBar);
-                if (idx < 0) continue;
-                const cd = ln.candles[idx];
-                const k = ln.count - n + idx;
-                const cx = barToX(laneStartBar + k * ls.slotW + ls.slotW * 0.5);
-                ctx.fillStyle = tg.accent ? '#27d5e0' : '#91aeb8';
-                ctx.font = '800 9px "JetBrains Mono", monospace';
-                ctx.textAlign = 'center';
-                ctx.fillText(tg.tag, cx, abv ? priceToY(cd.h) - 6 : priceToY(cd.l) + 12);
-              }
-            }
-          }
-
-          // Lane High / Low times
-          if (cfg.poHlTimes && n > 0) {
-            const chi = ln.candles[hiIdx], clo = ln.candles[loIdx];
-            const xHi = barToX(laneStartBar + (ln.count - n + hiIdx) * ls.slotW + ls.slotW * 0.5);
-            const xLo = barToX(laneStartBar + (ln.count - n + loIdx) * ls.slotW + ls.slotW * 0.5);
-            ctx.fillStyle = 'rgba(145, 174, 184, 0.85)';
-            ctx.font = '500 8.5px "JetBrains Mono", monospace';
-            ctx.textAlign = 'center';
-            const yHiLbl = Math.max(plotTop + 28, priceToY(chi.h) - 6);
-            const yLoLbl = Math.min(plotBot - 6, priceToY(clo.l) + 14);
-            ctx.fillText(an.helpers.formatTzTime(chi.startTime, 'HH:mm'), xHi, yHiLbl);
-            ctx.fillText(an.helpers.formatTzTime(clo.startTime, 'HH:mm'), xLo, yLoLbl);
-          }
-
-          // HTF Lane Header / Footer Badge
-          if (cfg.poBadge !== 'Off') {
-            const cxm = barToX(laneStartBar + ((ln.count - 1) * ls.slotW + ls.slotW) * 0.5);
-            let badge = ln.tfLabel;
-            if (ln.isSrc && cfg.poPhaseTimer) {
-              badge = `✦ ${ln.tfLabel} · C${an.poLivePhase}`;
-            } else if (ln.isSrc) {
-              badge = `✦ ${ln.tfLabel}`;
-            }
-            const sub = cfg.poBadge === '% left' && Number.isFinite(ln.timer.pctLeft)
-              ? `(${Math.round(ln.timer.pctLeft * 100)}%)`
-              : (ln.timer.remTxt ? `(${ln.timer.remTxt})` : '');
-            const urgent = Number.isFinite(ln.timer.pctLeft) && ln.timer.pctLeft < 0.1;
-            ctx.fillStyle = urgent ? '#ff647d' : ln.isSrc ? '#27d5e0' : '#91aeb8';
-            ctx.font = '800 9.5px "JetBrains Mono", monospace';
-            ctx.textAlign = 'center';
-            ctx.fillText(`${badge} ${sub}`, cxm, plotTop + 13);
-          }
-
-          // HTF SMT Lines on matching HTF lane
-          if (cfg.po3ShowSmt && cfg.poSmtHtf && an.poSmtMarks.length > 0) {
-            for (const sm of an.poSmtMarks) {
-              const sl = an.poSmtLanes[sm.lane - 1];
-              if (!sl) continue;
-              if (window.BandzPo3Engine.tfSeconds(ln.tf) === window.BandzPo3Engine.tfSeconds(sl.tf)) {
-                const ir = ln.candles.findIndex(c => c.startBar === sm.refStart);
-                const ic = ln.candles.findIndex(c => c.startBar === sm.curStart);
-                if (ir >= 0 && ic >= 0) {
-                  const xr = barToX(laneStartBar + (ln.count - n + ir) * ls.slotW + ls.slotW * 0.5);
-                  const xc = barToX(laneStartBar + (ln.count - n + ic) * ls.slotW + ls.slotW * 0.5);
-                  ctx.save();
-                  ctx.strokeStyle = sm.dir === -1 ? '#ff647d' : '#5db7e8';
-                  ctx.lineWidth = 2;
-                  ctx.beginPath();
-                  ctx.moveTo(xr, priceToY(sm.refLevel));
-                  ctx.lineTo(xc, priceToY(sm.curLevel));
-                  ctx.stroke();
-                  ctx.restore();
-                }
-              }
-            }
-          }
-        }
-      }
-
-      // ── 11) Live Price Horizontal Dashed Line ───────────────────────────────
-      const livePx = (this.quote && Number.isFinite(this.quote.price)) ? this.quote.price : an.lastPrice;
-      const yLive = priceToY(livePx);
-      if (yLive >= plotTop && yLive <= plotBot) {
-        ctx.save();
-        ctx.strokeStyle = 'rgba(24, 209, 154, 0.72)';
-        ctx.lineWidth = 1.1;
-        ctx.setLineDash([3, 3]);
-        ctx.beginPath();
-        ctx.moveTo(plotLeft, yLive);
-        ctx.lineTo(plotRight, yLive);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      // Crosshair inside plot
-      let hoverBar = null;
-      if (this.hoverX !== null && this.hoverY !== null &&
-        this.hoverX >= plotLeft && this.hoverX <= plotRight &&
-        this.hoverY >= plotTop && this.hoverY <= plotBot) {
-        ctx.save();
-        ctx.strokeStyle = this.pickMode ? 'rgba(242, 184, 75, 0.75)' : 'rgba(145, 174, 184, 0.45)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([4, 4]);
-        ctx.beginPath();
-        ctx.moveTo(plotLeft, this.hoverY);
-        ctx.lineTo(plotRight, this.hoverY);
-        ctx.moveTo(this.hoverX, plotTop);
-        ctx.lineTo(this.hoverX, plotBot);
-        ctx.stroke();
-        ctx.restore();
-
-        const bIdx = Math.round(xToBar(this.hoverX));
-        if (bIdx >= 0 && bIdx < N) hoverBar = bars[bIdx];
-      }
-
-      ctx.restore(); // end plot clip
-
-      // ── Right Price Axis Live Pill + Hover Price Pill ──────────────────────
-      if (yLive >= plotTop - 10 && yLive <= plotBot + 10) {
-        ctx.fillStyle = '#18d19a';
-        ctx.fillRect(plotRight + 2, yLive - 9, padRight - 4, 18);
-        ctx.fillStyle = '#031510';
-        ctx.font = '800 10.5px "JetBrains Mono", monospace';
-        ctx.textAlign = 'left';
-        ctx.fillText(fmt(livePx), plotRight + 7, yLive + 3.5);
-      }
-      if (this.hoverY !== null && this.hoverY >= plotTop && this.hoverY <= plotBot) {
-        const hp = this._yToPrice(this.hoverY);
-        ctx.fillStyle = this.pickMode ? '#f2b84b' : '#1b3545';
-        ctx.fillRect(plotRight + 2, this.hoverY - 9, padRight - 4, 18);
-        ctx.fillStyle = this.pickMode ? '#051018' : '#eefaff';
-        ctx.font = '700 10.5px "JetBrains Mono", monospace';
-        ctx.textAlign = 'left';
-        ctx.fillText(fmt(hp), plotRight + 7, this.hoverY + 3.5);
-      }
-
-      // ── Bottom Time Axis Labels ────────────────────────────────────────────
-      ctx.strokeStyle = 'rgba(92, 190, 214, 0.18)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(plotLeft, plotBot);
-      ctx.lineTo(plotRight, plotBot);
-      ctx.moveTo(plotRight, plotTop);
-      ctx.lineTo(plotRight, plotBot);
-      ctx.stroke();
-
-      const stepBars = Math.max(6, Math.round(88 / bw));
-      ctx.fillStyle = '#7ea1ae';
-      ctx.font = '500 10px "JetBrains Mono", monospace';
-      ctx.textAlign = 'center';
-      for (let i = visStartIdx; i <= visEndIdx; i += stepBars) {
-        const x = barToX(i);
-        if (x < plotLeft + 26 || x > plotRight - 26) continue;
-        const lbl = an.helpers.formatTzTime(bars[i].t, 'HH:mm');
-        ctx.fillText(lbl, x, plotBot + 15);
-      }
-
-      // Hover time badge on bottom axis
-      if (hoverBar && this.hoverX !== null) {
-        const tLbl = an.helpers.formatTzTime(hoverBar.t, 'dd/MM HH:mm');
-        ctx.fillStyle = '#143042';
-        ctx.fillRect(this.hoverX - 42, plotBot + 2, 84, 18);
-        ctx.fillStyle = '#eefaff';
-        ctx.font = '700 10px "JetBrains Mono", monospace';
-        ctx.fillText(tLbl, this.hoverX, plotBot + 14);
-      }
-
-      // ── Top-Left OHLCV Bar Info Overlay ────────────────────────────────────
-      const showB = hoverBar || bars[N - 1];
-      if (showB) {
-        const isUp = showB.c >= showB.o;
-        const ohlcTxt = `O ${fmt(showB.o)}  H ${fmt(showB.h)}  L ${fmt(showB.l)}  C ${fmt(showB.c)}  (${an.helpers.formatTzTime(showB.t, 'dd/MM HH:mm')} NY)`;
-        ctx.fillStyle = isUp ? '#18d19a' : '#ff647d';
-        ctx.font = '600 11px "JetBrains Mono", monospace';
-        ctx.textAlign = 'left';
-        ctx.fillText(ohlcTxt, plotLeft + 6, 20);
-      }
-
-      if (this.pickMode) {
-        ctx.fillStyle = 'rgba(242, 184, 75, 0.95)';
-        ctx.font = '800 11.5px "DM Sans", sans-serif';
-        ctx.textAlign = 'right';
-        ctx.fillText(`🎯 Klik pada chart untuk set ${this.pickMode.toUpperCase()}`, plotRight - 10, 20);
-      }
-
-      ctx.restore();
-    }
+  const DEFAULT_SETTINGS = {
+    // Quick toggles
+    po3ShowCandles: true,
+    po3ShowProfile: true,
+    po3ShowCisd: true,
+    po3ShowTSpot: true,
+    poSpotStrict: 'Calibrated', // Calibrated | Open | Easy | Medium | Hard | Max
+    po3ShowSmt: true,
+    po3ShowPsp: true,
+    po3ShowSmtLbl: true,
+    po3ShowTable: true,
+    po3ShowStdv: true,
+    po3ShowImb: true,
+    po3ShowMarks: true,
+    po3ShowLevels: true,
+    po3ShowVOpen: true,
+    po3ShowLiq: true,
+    po3ShowMtfCisd: true,
+    po3ShowEFvg: true,
+    poShowSigPanel: true,
+    poOrdOn: true,
+
+    // 1 · Setup
+    poAutoHtf: true,
+    poAutoCount: true,
+    poPreset: '6H / 90m', // '4H / 1H' | '6H / 90m' | '7H / 1H'
+    poL1On: true, poL1Tf: '30', poL1N: 8,
+    poL2On: true, poL2Tf: '90', poL2N: 6,
+    poL3On: true, poL3Tf: '360', poL3N: 3,
+    poSourceSel: 'Auto', // Auto | HTF 1 | HTF 2 | HTF 3
+    poProfileBias: 'Auto', // Auto | Bullish only | Bearish only
+    poSsmtBias: 'Auto-Filter', // Off | Auto-Filter | Bullish only | Bearish only
+    poAnchorH: 18,
+
+    // 2 · Assets
+    poDivMode: 'Tetrad', // Dyad | Triad | Triad (GXT) | Tetrad
+
+    // 3 · Po3 profile
+    poChartLabels: true,
+    poLabelMode: 'C1/C2/C3', // Off | C1/C2/C3 | C1/C2/C3/C4
+    poSweepLine: true,
+    poTSpotDir: true,
+    poEFvgDisp: true,
+    poEFvgSpot: true,
+    poEFvgLife: '30',
+    poTSpotMode: 'Close → range %', // 'Close → range %' | 'C2 open → wick %'
+    poT50: 50.0,
+    poT25: 25.0,
+    poLeaveC3: true,
+    poSeqGate: 'Wait for xC2', // 'Wait for xC2' | 'Immediate'
+    poPspOnly: false,
+    poReqC2In: true,
+    poReqC3Dir: true,
+    poC2MinSweep: 5.0,
+    poReqLeave: true,
+    poPhaseNames: true,
+    poPhaseTimer: true,
+    poSigMarks: true,
+
+    // 4 · CISD + STDV
+    poCisdScope: 'Sequence only', // 'Sequence only' | 'All'
+    poSeqCisdTf: 'Chart', // 'Chart' | '3m' | '5m'
+    poCisdSens: 'Standard', // 'Standard' | 'Sensitive'
+    poCisdMinRun: 2,
+    poCisdFilterInv: true,
+    poCisdMax: 15,
+    poStdvPrice: true,
+    poStdvLevels: '-2, -2.5, -4, -4.5',
+    poStdvFill: true,
+    poStdvLeg: true,
+
+    // 5 · SMT / SSMT
+    poSmtChart: true,
+    poSmtHtf: true,
+    poSmtDots: true,
+    poSmtLabels: 'HTF + Assets', // Off | HTF | Assets | HTF + Assets
+    poSt1On: true,  // 15m
+    poSt2On: true,  // 30m
+    poSt3On: false, // 1H
+    poSt4On: true,  // 90m
+    poSt5On: false, // 4H
+    poSt6On: true,  // 6H
+    poSt7On: false, // 1D
+    poSsmtOn: true,
+    poSmtAll: false,
+    poSmtLookback: 3,
+    poSmtCycles: 3,
+    poSmtMinRatio: 6.0,
+    poSmtMaxRatio: 100.0,
+
+    // 6 · PSP
+    poPspOn: true,
+    poPspAll: false,
+
+    // 7 · HTF candles
+    poFvgOn: true,
+    poViOn: true,
+    poMidpoint: true,
+    poBadge: 'Full', // Off | TF only | Full | % left
+    poBadgePos: 'Both',
+    poHtfSweep: true,
+    poHlTimes: true,
+    poDivider: false,
+    poRightOffset: 10,
+    poLaneGap: 10,
+    poCandleW: 1,
+
+    // 8 · Levels & opens
+    poKeyPd: true,
+    poKeyEq: true,
+    poKeyDay: true,
+    poKeyWk: true,
+    poCoAuto: true,
+    poCo1On: true, poCo1: '0000-0001',
+    poCo2On: false, poCo2: '0830-0831',
+    poCo3On: true, poCo3: '0930-0931',
+    poCo4On: true, poCo4: '1000-1001',
+    poCo5On: true, poCo5: '1330-1331',
+    poLiqKeep: 2,
+    poVOpenTfIn: '30',
+    poVOpenKeep: 8,
+    poVOpenLabel: true,
+    poHOpen: true,
+
+    // 9 · Header & text
+    poChecklist: true,
+    poTz: 'America/New_York',
+
+    // 10 · Order entry (TP / SL)
+    poOrdCisd: true,
+    poOrdC3: true,
+    poOrdC4: true,
+    poOrdEntryMode: 'Near edge', // Near edge | Midpoint | Far edge | Market
+    poOrdSlBuf: 10.0,
+    poOrdTp1Mode: 'C1 midpoint', // RR | C1 midpoint | C1 opposite extreme
+    poOrdTp1Rr: 2.0,
+    poOrdTp2Mode: 'C1 opposite extreme', // RR | C1 opposite extreme
+    poOrdTp2Rr: 4.0,
+    poOrdKeep: 4,
+    poOrdExpire: 48,
+    poOrdExtend: 8,
+    poOrdGate: true,
+    poOrdCisdWait: true,
+    poOrdLate: 6,
+    poOrdC34Conf: true,
+    poOrdMaxPer: 1,
+    poOrdMaxRiskPct: 5.0,
+    poOrdMinRr: 1.0,
+    poOrdSlip: 2,
+    poOrdPartial: 50.0,
+    poOrdMarks: 12,
+    poOrdHideClosed: false,
+    poChartLiveOnly: true,
+    poNowBars: 3,
+
+    // 11 · Signal quality (anti-fake)
+    poSigCloseDir: true,
+    poSigWickPct: 0.0,
+    poSlAtrFloor: 0.25,
+
+    // Market metadata defaults
+    mintick: 0.01,
+    digits: 2
+  };
+
+  function tfSeconds(tf) {
+    if (!tf) return NaN;
+    const s = String(tf).trim();
+    if (/^\d+$/.test(s)) return Number(s) * 60;
+    const m = /^(\d+)\s*([mMhHdDwW])$/.exec(s);
+    if (!m) return NaN;
+    const n = Number(m[1]);
+    const u = m[2].toUpperCase();
+    if (u === 'M') return n * 60;
+    if (u === 'H') return n * 3600;
+    if (u === 'D') return n * 86400;
+    if (u === 'W') return n * 604800;
+    return NaN;
   }
 
-  root.BandzPo3Chart = BandzPo3Chart;
-}(typeof self !== 'undefined' ? self : this));
+  function fmtTf(tf) {
+    const s = tfSeconds(tf);
+    if (!Number.isFinite(s)) return String(tf);
+    if (s < 3600 || (s < 86400 && s % 3600 !== 0)) return `${Math.round(s / 60)}m`;
+    if (s < 86400) return `${Math.round(s / 3600)}H`;
+    if (s < 604800) return `${Math.round(s / 86400)}D`;
+    if (s < 2592000) return `${Math.round(s / 604800)}W`;
+    return `${Math.round(s / 2592000)}M`;
+  }
+
+  function tfLogo(tf) {
+    const s = tfSeconds(tf);
+    if (!Number.isFinite(s)) return String(tf).toLowerCase();
+    if (s < 60) return `${Math.trunc(s)}s`;
+    if (s < 3600 || (s < 86400 && s % 3600 !== 0)) return `m${Math.trunc(s / 60)}`;
+    if (s < 86400) return `${Math.trunc(s / 3600)}hr`;
+    if (s === 86400) return '1d';
+    if (s === 604800) return '1w';
+    return String(tf).toLowerCase();
+  }
+
+  // Timezone formatter cache (DST safe for America/New_York etc.)
+  const _dtfCache = new Map();
+  const _tzOffHourCache = new Map();
+
+  function _getDtf(tz) {
+    if (!_dtfCache.has(tz)) {
+      _dtfCache.set(tz, new Intl.DateTimeFormat('en-US', {
+        timeZone: tz,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23'
+      }));
+    }
+    return _dtfCache.get(tz);
+  }
+
+  function getTzParts(tMs, tz) {
+    const dtf = _getDtf(tz);
+    const parts = dtf.formatToParts(new Date(tMs));
+    let year = 0, month = 1, day = 1, hour = 0, minute = 0, second = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (p.type === 'year') year = Number(p.value);
+      else if (p.type === 'month') month = Number(p.value);
+      else if (p.type === 'day') day = Number(p.value);
+      else if (p.type === 'hour') hour = Number(p.value) % 24;
+      else if (p.type === 'minute') minute = Number(p.value);
+      else if (p.type === 'second') second = Number(p.value);
+    }
+    return { year, month, day, hour, minute, second };
+  }
+
+  function getTzOffsetMs(tMs, tz) {
+    const hrKey = `${tz}:${Math.floor(tMs / 3600000)}`;
+    if (_tzOffHourCache.has(hrKey)) return _tzOffHourCache.get(hrKey);
+    const pt = getTzParts(tMs, tz);
+    const lm = Date.UTC(pt.year, pt.month - 1, pt.day, pt.hour, pt.minute, 0);
+    const off = lm - (tMs - (tMs % 60000));
+    if (_tzOffHourCache.size > 5000) _tzOffHourCache.clear();
+    _tzOffHourCache.set(hrKey, off);
+    return off;
+  }
+
+  function formatTzTime(tMs, pattern, tz) {
+    if (!Number.isFinite(tMs)) return '';
+    const pt = getTzParts(tMs, tz);
+    const HH = String(pt.hour).padStart(2, '0');
+    const mm = String(pt.minute).padStart(2, '0');
+    const ss = String(pt.second).padStart(2, '0');
+    const dd = String(pt.day).padStart(2, '0');
+    const MM = String(pt.month).padStart(2, '0');
+    if (pattern === 'HH:mm:ss') return `${HH}:${mm}:${ss}`;
+    if (pattern === 'dd/MM HH:mm') return `${dd}/${MM} ${HH}:${mm}`;
+    return `${HH}:${mm}`;
+  }
+
+  function fmtDur(ms) {
+    const totalS = Math.floor(Math.max(ms, 0) / 1000);
+    const hrs = Math.floor(totalS / 3600);
+    const mins = Math.floor((totalS % 3600) / 60);
+    const secs = totalS % 60;
+    const mm = String(mins).padStart(2, '0');
+    const ss = String(secs).padStart(2, '0');
+    return hrs > 0 ? `${hrs}:${mm}:${ss}` : `${mm}:${ss}`;
+  }
+
+  function fmtPrice(val, digits = 2) {
+    if (!Number.isFinite(val)) return '–';
+    return Number(val).toFixed(digits);
+  }
+
+  function poBucket(tMs, tf, tz, anchorH) {
+    const sec = tfSeconds(tf);
+    if (!Number.isFinite(sec) || sec <= 0) return NaN;
+    const off = getTzOffsetMs(tMs, tz);
+    const lm = (tMs - (tMs % 60000)) + off;
+    return Math.floor((lm - anchorH * 3600000) / (sec * 1000));
+  }
+
+  function poHtfSpan(tMs, tf, bk, tz, anchorH, chartIsIntraday) {
+    const sec = tfSeconds(tf);
+    if (!Number.isFinite(sec) || sec <= 0) return [NaN, NaN];
+    if (chartIsIntraday && sec < 86400 && Number.isFinite(bk)) {
+      const off = getTzOffsetMs(tMs, tz);
+      const o = Math.round(anchorH * 3600000 + bk * sec * 1000) - off;
+      const c = Math.round(anchorH * 3600000 + (bk + 1) * sec * 1000) - off;
+      return [o, c];
+    }
+    // 1D / 1W UTC day/week boundary fallback
+    const ms = sec * 1000;
+    const o = Math.floor(tMs / ms) * ms;
+    return [o, o + ms];
+  }
+
+  function poBucketCloseOf(tMs, tf, tz, anchorH, chartIsIntraday) {
+    const sec = tfSeconds(tf);
+    if (!Number.isFinite(sec) || !Number.isFinite(tMs)) return NaN;
+    if (chartIsIntraday && sec < 86400) {
+      const off = getTzOffsetMs(tMs, tz);
+      const lm = (tMs - (tMs % 60000)) + off;
+      const bk = Math.floor((lm - anchorH * 3600000) / (sec * 1000));
+      return Math.round(anchorH * 3600000 + (bk + 1) * sec * 1000) - off;
+    }
+    return tMs + sec * 1000;
+  }
+
+  function poDir(o, c) {
+    return c > o ? 1 : c < o ? -1 : 0;
+  }
+
+  function poAutoLaneTf(n, chartTf, preset) {
+    const s = tfSeconds(chartTf);
+    const mid = preset === '6H / 90m' ? '90' : '60';
+    const top = preset === '6H / 90m' ? '360' : preset === '7H / 1H' ? '420' : '240';
+    if (s < 86400) {
+      if (s <= 60) return n === 1 ? '15' : n === 2 ? mid : n === 3 ? top : '';
+      if (s <= 300) return n === 1 ? '30' : n === 2 ? mid : n === 3 ? top : '';
+      if (s <= 900) return n === 1 ? mid : n === 2 ? top : n === 3 ? '1D' : '';
+      if (s <= 3600) return n === 1 ? top : n === 2 ? '1D' : n === 3 ? '1W' : '';
+      return n === 1 ? '1D' : n === 2 ? '1W' : n === 3 ? '1M' : '';
+    }
+    if (s === 86400) return n === 1 ? '1W' : n === 2 ? '1M' : n === 3 ? '3M' : '';
+    return n === 1 ? '1M' : n === 2 ? '3M' : n === 3 ? '12M' : '';
+  }
+
+  function poTfValid(tf, chartTf) {
+    if (!tf || !String(tf).length) return false;
+    const a = tfSeconds(tf);
+    const b = tfSeconds(chartTf);
+    return Number.isFinite(a) && Number.isFinite(b) && a > b;
+  }
+
+  function poIsQuarterTf(tf) {
+    const s = tfSeconds(tf);
+    return s === 5400 || s === 21600;
+  }
+
+  function poParseLevels(txt) {
+    if (!txt) return [];
+    return String(txt)
+      .replace(/\s+/g, '')
+      .split(',')
+      .map(Number)
+      .filter(v => Number.isFinite(v));
+  }
+
+  // Exact Wilder RMA ATR(14) matching Pine ta.atr(14)
+  function computeAtr14(bars) {
+    const n = bars.length;
+    const atr = new Array(n).fill(NaN);
+    const len = 14;
+    if (n === 0) return atr;
+    const tr = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const b = bars[i];
+      if (i === 0) {
+        tr[i] = b.h - b.l;
+      } else {
+        const pc = bars[i - 1].c;
+        tr[i] = Math.max(b.h - b.l, Math.abs(b.h - pc), Math.abs(b.l - pc));
+      }
+    }
+    if (n < len) return atr;
+    let sum = 0;
+    for (let i = 0; i < len; i++) sum += tr[i];
+    let rma = sum / len;
+    atr[len - 1] = rma;
+    for (let i = len; i < n; i++) {
+      rma = (rma * (len - 1) + tr[i]) / len;
+      atr[i] = rma;
+    }
+    return atr;
+  }
+
+  /**
+   * Run Bandz Po3 Profiler on historical+live bars and correlated peers.
+   * @param {Object} params
+   * @param {Array}  params.bars       [{t, tc, o, h, l, c, v}]
+   * @param {Array}  params.peers      [{name, logo, invert, bars:[{t,o,h,l,c}]}]
+   * @param {string} params.assetClass 'crypto' | 'com' | 'fx' | 'idx'
+   * @param {string} params.chartTf    '1m'|'3m'|'5m'|'15m'|'30m'|'1h'
+   * @param {Object} params.settings   Override subset of DEFAULT_SETTINGS
+   * @param {number} params.nowMs      Current epoch ms for live countdowns
+   */
+  function analyze(params) {
+    const bars = Array.isArray(params.bars) ? params.bars : [];
+    const peers = Array.isArray(params.peers) ? params.peers : [];
+    const assetClass = params.assetClass || 'crypto';
+    const chartTf = params.chartTf || '5m';
+    const cfg = Object.assign({}, DEFAULT_SETTINGS, params.settings || {});
+    const nowMs = Number.isFinite(params.nowMs) ? params.nowMs : Date.now();
+
+    const mintick = Number.isFinite(cfg.mintick) && cfg.mintick > 0 ? cfg.mintick : 0.01;
+    const digits = Number.isFinite(cfg.digits) ? cfg.digits : 2;
+    const chartSec = tfSeconds(chartTf) || 300;
+    const chartMs = chartSec * 1000;
+    const chartIsIntraday = chartSec < 86400;
+
+    // Peer count by poDivMode (Dyad=1, Triad=2, Tetrad=3)
+    const peerCap = cfg.poDivMode === 'Dyad' ? 1 : cfg.poDivMode === 'Tetrad' ? 3 : 2;
+    const activePeers = peers.slice(0, peerCap);
+    const poAOn = [0, 1, 2, 3].map(k => Boolean(activePeers[k] && Array.isArray(activePeers[k].bars) && activePeers[k].bars.length > 0));
+    const poAInv = [0, 1, 2, 3].map(k => Boolean(activePeers[k] && activePeers[k].invert));
+    const poALogos = [0, 1, 2, 3].map(k => activePeers[k] ? (activePeers[k].logo || activePeers[k].name || `p${k + 1}`) : '');
+    const poANames = [0, 1, 2, 3].map(k => activePeers[k] ? (activePeers[k].name || `Peer${k + 1}`) : '');
+    const poConfData = poAOn.some(Boolean);
+
+    // Build peer lookup maps by bar open timestamp t
+    const peerMaps = activePeers.map(p => {
+      const m = new Map();
+      for (let i = 0; i < p.bars.length; i++) {
+        m.set(p.bars[i].t, p.bars[i]);
+      }
+      return m;
+    });
+
+    // Lane TF resolution
+    const poTf1 = cfg.poAutoHtf ? poAutoLaneTf(1, chartTf, cfg.poPreset) : cfg.poL1Tf;
+    const poTf2 = cfg.poAutoHtf ? poAutoLaneTf(2, chartTf, cfg.poPreset) : cfg.poL2Tf;
+    const poTf3 = cfg.poAutoHtf ? poAutoLaneTf(3, chartTf, cfg.poPreset) : cfg.poL3Tf;
+    const poN1 = cfg.poAutoCount ? 8 : cfg.poL1N;
+    const poN2 = cfg.poAutoCount ? 6 : cfg.poL2N;
+    const poN3 = cfg.poAutoCount ? 3 : cfg.poL3N;
+
+    const poLaneOk1 = Boolean(cfg.poL1On && poTfValid(poTf1, chartTf));
+    const poLaneOk2 = Boolean(cfg.poL2On && poTfValid(poTf2, chartTf));
+    const poLaneOk3 = Boolean(cfg.poL3On && poTfValid(poTf3, chartTf));
+
+    const poLanes = [
+      { cs: [], tf: poTf1, count: poN1, active: poLaneOk1 },
+      { cs: [], tf: poTf2, count: poN2, active: poLaneOk2 },
+      { cs: [], tf: poTf3, count: poN3, active: poLaneOk3 }
+    ];
+
+    function pickSource() {
+      if (cfg.poSourceSel === 'HTF 1') return poLaneOk1 ? 1 : 0;
+      if (cfg.poSourceSel === 'HTF 2') return poLaneOk2 ? 2 : 0;
+      if (cfg.poSourceSel === 'HTF 3') return poLaneOk3 ? 3 : 0;
+      if (poLaneOk1 && tfSeconds(poTf1) / chartSec >= 12.0) return 1;
+      if (poLaneOk2 && tfSeconds(poTf2) / chartSec >= 12.0) return 2;
+      if (poLaneOk3 && tfSeconds(poTf3) / chartSec >= 12.0) return 3;
+      if (poLaneOk3) return 3;
+      if (poLaneOk2) return 2;
+      if (poLaneOk1) return 1;
+      return 0;
+    }
+
+    const poSrcNo = pickSource();
+    const poSrcLane = poLanes[Math.max(poSrcNo, 1) - 1];
+    const poSrcOk = poSrcNo > 0 && poSrcLane.active;
+
+    // SMT Lanes: 15, 30, 60, 90, 240, 360, 1D
+    const smtTfs = ['15', '30', '60', '90', '240', '360', '1D'];
+    const smtToggles = [cfg.poSt1On, cfg.poSt2On, cfg.poSt3On, cfg.poSt4On, cfg.poSt5On, cfg.poSt6On, cfg.poSt7On];
+    const poSmtLanes = smtTfs.map((tf, idx) => {
+      let ok = Boolean(cfg.po3ShowSmt && smtToggles[idx] && poTfValid(tf, chartTf));
+      if (ok) {
+        const ratio = tfSeconds(tf) / chartSec;
+        ok = ratio >= cfg.poSmtMinRatio && ratio <= cfg.poSmtMaxRatio;
+      }
+      return { cs: [], tf, count: cfg.poSmtLookback + 2, active: ok };
+    });
+
+    const poVOpenOwn = poTfValid(cfg.poVOpenTfIn, chartTf);
+    const poSeqSlot = cfg.poSeqCisdTf === '3m' && chartSec < 180 ? 1 : cfg.poSeqCisdTf === '5m' && chartSec < 300 ? 2 : 0;
+
+    // State containers
+    const poRecs = [];
+    const poSmtMarks = [];
+    const poCisds = [];
+    const poOpens = [];
+    const poLiqs = [];
+    const poEFvgs = [];
+    const poTrades = [];
+    const signalMarkers = []; // For chart markers (CISD, CISD ORD, C3, C4)
+    const alertLog = [];      // Chronological event log
+
+    // CISD tracking
+    let poBearRunFirst = NaN, poBearRunLast = NaN, poBearRunBar = NaN, poBearRunLen = 0;
+    let poBullRunFirst = NaN, poBullRunLast = NaN, poBullRunBar = NaN, poBullRunLen = 0;
+
+    // Aggregated 3m / 5m CISD
+    const makeAgg = tf => ({
+      tf, o: NaN, h: NaN, l: NaN, c: NaN, startBar: NaN, has: false, doneBar: NaN,
+      prevDir: 0, bearFirst: NaN, bearLast: NaN, bearBar: NaN, bearLen: 0,
+      bullFirst: NaN, bullLast: NaN, bullBar: NaN, bullLen: 0, hitLvl: NaN, hitStart: NaN
+    });
+    const poAgg3 = makeAgg('3');
+    const poAgg5 = makeAgg('5');
+    const poAgg3On = chartIsIntraday && chartSec < 180;
+    const poAgg5On = chartIsIntraday && chartSec < 300;
+
+    // Key levels
+    let poDayHi = NaN, poDayLo = NaN, poDayHiT = NaN, poDayLoT = NaN;
+    let poPdh = NaN, poPdl = NaN, poPdhT = NaN, poPdlT = NaN;
+    let poDayOpen = NaN, poDayOpenT = NaN, poWkOpen = NaN, poWkOpenT = NaN;
+    let poSrcOpenBar = NaN, poSrcOpenTime = NaN, poSrcOpenPrice = NaN;
+
+    const poCoUseAuto = cfg.poCoAuto && (assetClass === 'crypto' || assetClass === 'fx' || assetClass === 'com');
+    const poCoSess = poCoUseAuto
+      ? (assetClass === 'crypto'
+        ? ['0000-0001', '0300-0301', '0930-0931', '1000-1001', '2000-2001']
+        : ['0000-0001', '0300-0301', '0800-0801', '0830-0831', '0930-0931'])
+      : [cfg.poCo1, cfg.poCo2, cfg.poCo3, cfg.poCo4, cfg.poCo5];
+    const poCoOn = poCoUseAuto
+      ? [true, true, true, true, true]
+      : [cfg.poCo1On, cfg.poCo2On, cfg.poCo3On, cfg.poCo4On, cfg.poCo5On];
+    const poCoP = new Array(5).fill(NaN);
+    const poCoT = new Array(5).fill(NaN);
+
+    const atrArr = computeAtr14(bars);
+
+    // Helper functions operating over current bar state
+    function getPeerOhlc(barT) {
+      const poSO = [NaN, NaN, NaN, NaN];
+      const poSH = [NaN, NaN, NaN, NaN];
+      const poSL = [NaN, NaN, NaN, NaN];
+      const poSC = [NaN, NaN, NaN, NaN];
+      const poSOk = [false, false, false, false];
+      for (let k = 0; k < 4; k++) {
+        if (!poAOn[k] || !peerMaps[k]) continue;
+        const pb = peerMaps[k].get(barT);
+        if (pb && Number.isFinite(pb.o) && Number.isFinite(pb.h) && Number.isFinite(pb.l) && Number.isFinite(pb.c)) {
+          poSO[k] = pb.o;
+          poSH[k] = pb.h;
+          poSL[k] = pb.l;
+          poSC[k] = pb.c;
+          poSOk[k] = true;
+        }
+      }
+      return { poSO, poSH, poSL, poSC, poSOk };
+    }
+
+    function ingestCandle(lane, isNew, barIdx, b, peerData) {
+      if (!lane.active) return;
+      const n = lane.cs.length;
+      const opened = n > 0 && lane.cs[n - 1].startTime === b.t;
+      if (isNew && !opened) {
+        const cd = {
+          o: b.o, h: b.h, l: b.l, c: b.c,
+          startBar: barIdx, startTime: b.t, hiBar: barIdx, loBar: barIdx,
+          ao: peerData.poSO.slice(),
+          ah: peerData.poSH.slice(),
+          al: peerData.poSL.slice(),
+          ac: peerData.poSC.slice(),
+          ok: peerData.poSOk.slice()
+        };
+        lane.cs.push(cd);
+        while (lane.cs.length > 24) lane.cs.shift();
+      } else if (n > 0) {
+        const cd = lane.cs[n - 1];
+        if (b.h > cd.h) { cd.h = b.h; cd.hiBar = barIdx; }
+        if (b.l < cd.l) { cd.l = b.l; cd.loBar = barIdx; }
+        cd.c = b.c;
+        for (let k = 0; k < 4; k++) {
+          if (peerData.poSOk[k]) {
+            if (cd.ok[k]) {
+              cd.ah[k] = Math.max(cd.ah[k], peerData.poSH[k]);
+              cd.al[k] = Math.min(cd.al[k], peerData.poSL[k]);
+              cd.ac[k] = peerData.poSC[k];
+            } else {
+              cd.ao[k] = peerData.poSO[k];
+              cd.ah[k] = peerData.poSH[k];
+              cd.al[k] = peerData.poSL[k];
+              cd.ac[k] = peerData.poSC[k];
+              cd.ok[k] = true;
+            }
+          }
+        }
+      }
+    }
+
+    function poPspFlag(cd) {
+      const d = poDir(cd.o, cd.c);
+      let valid = 0, differ = 0;
+      for (let k = 0; k < 4; k++) {
+        if (poAOn[k] && cd.ok[k]) {
+          valid += 1;
+          const dk = poDir(cd.ao[k], cd.ac[k]) * (poAInv[k] ? -1 : 1);
+          if (dk !== d && dk !== 0 && d !== 0) differ += 1;
+        }
+      }
+      if (valid <= 0) return false;
+      return cfg.poPspAll ? differ === valid : differ > 0;
+    }
+
+    function poEvalSide(cs, side) {
+      const res = { side, i1: NaN, i2: NaN, phase: 0, closedIn: false, twoSided: false, alive: false };
+      const n = cs.length;
+      if (n >= 2) {
+        for (let back = 0; back <= 2; back++) {
+          const i2 = n - 1 - back;
+          if (i2 >= 1 && !res.alive) {
+            const c1 = cs[i2 - 1];
+            const c2 = cs[i2];
+            const isLive = i2 === n - 1;
+            const openInside = c2.o <= c1.h && c2.o >= c1.l;
+            const hiSw = c2.h > c1.h;
+            const loSw = c2.l < c1.l;
+            const closedIn = c2.c < c1.h && c2.c > c1.l;
+            const sweptThis = side === -1 ? hiSw : loSw;
+            const sweptOther = side === -1 ? loSw : hiSw;
+            const c1r = c1.h - c1.l;
+            const swDepth = side === -1 ? c2.h - c1.h : c1.l - c2.l;
+            const deepEnough = c1r > 0 && swDepth >= c1r * cfg.poC2MinSweep / 100.0;
+            if (openInside && sweptThis && deepEnough && (isLive || !cfg.poReqC2In || closedIn)) {
+              let survives = true;
+              if (i2 < n - 1) {
+                for (let j = i2 + 1; j < n; j++) {
+                  const cj = cs[j];
+                  if (side === -1 && cj.h > c2.h) survives = false;
+                  if (side === 1 && cj.l < c2.l) survives = false;
+                }
+              }
+              if (survives && cfg.poReqC3Dir && i2 < n - 2) {
+                const c3x = cs[i2 + 1];
+                survives = side === -1 ? c3x.c < c2.c : c3x.c > c2.c;
+              }
+              if (survives) {
+                res.i1 = i2 - 1;
+                res.i2 = i2;
+                res.phase = back + 2;
+                res.closedIn = closedIn;
+                res.twoSided = sweptOther;
+                res.alive = true;
+              }
+            }
+          }
+        }
+      }
+      return res;
+    }
+
+    function poFindRec(side, c2Start) {
+      for (let i = 0; i < poRecs.length; i++) {
+        if (poRecs[i].side === side && poRecs[i].c2StartBar === c2Start) return i;
+      }
+      return -1;
+    }
+
+    function poOtherSideAlive(rc) {
+      for (let i = 0; i < poRecs.length; i++) {
+        const o = poRecs[i];
+        if (o.side === -rc.side && o.c2StartBar === rc.c2StartBar && o.alive) return true;
+      }
+      return false;
+    }
+
+    function poSyncRecs(lane, sq, barT) {
+      let curC2 = NaN;
+      if (sq.alive) {
+        const c1 = lane.cs[sq.i1];
+        const c2 = lane.cs[sq.i2];
+        curC2 = c2.startBar;
+        const found = poFindRec(sq.side, c2.startBar);
+        let rc;
+        if (found >= 0) {
+          rc = poRecs[found];
+        } else {
+          rc = {
+            side: sq.side,
+            c1StartBar: NaN, c1ExtBar: NaN, c1Level: NaN,
+            c2StartBar: NaN, c2StartTime: NaN, c2Open: NaN, c2Wick: NaN, c2ExtBar: NaN,
+            c3StartBar: NaN, c3StartTime: NaN, c4StartTime: NaN, endTime: NaN,
+            maxPhase: 0, alive: false, twoSided: false, psp: false, smt: false,
+            c1Hi: NaN, c1Lo: NaN, spot3Dead: false, spot4Dead: false, dispFvg: false,
+            mcBar: [NaN, NaN, NaN], mcStart: [NaN, NaN, NaN], mcLvl: [NaN, NaN, NaN],
+            c2Close: NaN, c2Rng: NaN, c3Open: NaN, c3Wick: NaN, c3Close: NaN, c3Rng: NaN,
+            cisdBar: NaN, cisdStartBar: NaN, cisdLevel: NaN, cisdTime: NaN, cisdBrokeT: NaN,
+            alertCisd: false, alertC3: false, alertC4: false, cisdTried: false,
+            c3LeftBar: NaN, c4LeftBar: NaN, sigC3T: NaN, sigC4T: NaN
+          };
+          poRecs.push(rc);
+          while (poRecs.length > 10) poRecs.shift();
+        }
+        rc.c1StartBar = c1.startBar;
+        rc.c1ExtBar = sq.side === -1 ? c1.hiBar : c1.loBar;
+        rc.c1Level = sq.side === -1 ? c1.h : c1.l;
+        rc.c1Hi = c1.h;
+        rc.c1Lo = c1.l;
+        rc.c2StartBar = c2.startBar;
+        rc.c2StartTime = c2.startTime;
+        rc.c2Open = c2.o;
+        rc.c2Wick = sq.side === -1 ? c2.h : c2.l;
+        rc.c2ExtBar = sq.side === -1 ? c2.hiBar : c2.loBar;
+        rc.twoSided = sq.twoSided;
+        rc.maxPhase = Math.max(rc.maxPhase, sq.phase);
+        rc.alive = true;
+        rc.c2Close = c2.c;
+        rc.c2Rng = c2.h - c2.l;
+        if (!Number.isNaN(rc.cisdBar) && rc.cisdBar <= rc.c2ExtBar) {
+          rc.cisdBar = NaN; rc.cisdStartBar = NaN; rc.cisdLevel = NaN; rc.cisdTime = NaN; rc.cisdBrokeT = NaN;
+        }
+        for (let k = 0; k < 3; k++) {
+          const mb = rc.mcBar[k];
+          if (!Number.isNaN(mb) && mb <= rc.c2ExtBar) {
+            rc.mcBar[k] = NaN; rc.mcStart[k] = NaN; rc.mcLvl[k] = NaN;
+          }
+        }
+        if (sq.phase >= 3) {
+          const c3 = lane.cs[sq.i2 + 1];
+          rc.c3StartBar = c3.startBar;
+          rc.c3StartTime = c3.startTime;
+          rc.c3Open = c3.o;
+          rc.c3Wick = sq.side === -1 ? c3.h : c3.l;
+          rc.c3Close = c3.c;
+          rc.c3Rng = c3.h - c3.l;
+        }
+        if (sq.phase >= 4) {
+          const c4 = lane.cs[sq.i2 + 2];
+          rc.c4StartTime = c4.startTime;
+        }
+        rc.psp = poPspFlag(c2);
+      }
+      for (let i = 0; i < poRecs.length; i++) {
+        const r1 = poRecs[i];
+        if (r1.side === sq.side) {
+          const nowAlive = sq.alive && r1.c2StartBar === curC2;
+          if (r1.alive && !nowAlive) r1.endTime = barT;
+          r1.alive = nowAlive;
+        }
+      }
+    }
+
+    function poSpotZone(rc, which) {
+      let a = NaN, b = NaN;
+      if (cfg.poTSpotMode === 'Close → range %') {
+        const cl = which === 3 ? rc.c2Close : rc.c3Close;
+        const rg = which === 3 ? rc.c2Rng : rc.c3Rng;
+        const pct = which === 3 ? cfg.poT50 : cfg.poT25;
+        if (Number.isFinite(cl) && Number.isFinite(rg)) {
+          a = cl;
+          b = cl - rc.side * rg * pct / 100.0;
+        }
+      } else {
+        const op = which === 3 ? rc.c2Open : rc.c3Open;
+        const wk = which === 3 ? rc.c2Wick : rc.c3Wick;
+        if (Number.isFinite(op) && Number.isFinite(wk)) {
+          a = op;
+          b = op + (wk - op) * (which === 3 ? cfg.poT50 : cfg.poT25) / 100.0;
+        }
+      }
+      return [Math.max(a, b), Math.min(a, b)];
+    }
+
+    function poSpotOk(rc) {
+      const cisd = !Number.isNaN(rc.cisdBar);
+      const conf = rc.smt || rc.psp;
+      let ok = true;
+      if (cfg.poSpotStrict === 'Calibrated') {
+        ok = cisd && (!poConfData || conf);
+      } else if (cfg.poSpotStrict === 'Easy') {
+        ok = cisd || rc.smt;
+      } else if (cfg.poSpotStrict === 'Medium') {
+        ok = cisd && rc.smt;
+      } else if (cfg.poSpotStrict === 'Hard') {
+        ok = cisd && rc.smt && rc.psp;
+      } else if (cfg.poSpotStrict === 'Max') {
+        const rng = rc.c1Hi - rc.c1Lo;
+        const eq = (rc.c1Hi + rc.c1Lo) / 2.0;
+        const strong = rc.side === 1 ? rc.c2Close > eq : rc.c2Close < eq;
+        const depth = rc.side === 1 ? rc.c1Lo - rc.c2Wick : rc.c2Wick - rc.c1Hi;
+        const deep = rng > 0 && depth >= rng * 0.1;
+        ok = cisd && rc.smt && rc.psp && strong && deep && !rc.twoSided;
+      }
+      if (ok && cfg.poReqC2In && rc.maxPhase >= 3 && Number.isFinite(rc.c2Close)) {
+        ok = rc.c2Close < rc.c1Hi && rc.c2Close > rc.c1Lo;
+      }
+      if (ok && cfg.poReqC3Dir && rc.maxPhase >= 4 && Number.isFinite(rc.c3Close) && Number.isFinite(rc.c2Close)) {
+        ok = rc.side === 1 ? rc.c3Close > rc.c2Close : rc.c3Close < rc.c2Close;
+      }
+      return ok;
+    }
+
+    function poLevelUsed(arr, lvl) {
+      for (let i = 0; i < arr.length; i++) {
+        if (Math.abs(arr[i] - lvl) <= mintick * 2) return true;
+      }
+      return false;
+    }
+
+    function poUpsertSmt(laneNo, dir, refStart, curStart, refLevel, curLevel, refBar, curBar, who, isSsmt, barIdx) {
+      let idx = -1;
+      for (let i = 0; i < poSmtMarks.length; i++) {
+        const m0 = poSmtMarks[i];
+        if (m0.lane === laneNo && m0.dir === dir && m0.refStart === refStart && m0.curStart === curStart && m0.ssmt === isSsmt) {
+          idx = i;
+          break;
+        }
+      }
+      let m;
+      if (idx >= 0) {
+        m = poSmtMarks[idx];
+      } else {
+        m = { lane: laneNo, dir, refStart, curStart, madeBar: barIdx };
+        poSmtMarks.push(m);
+      }
+      m.refLevel = refLevel;
+      m.curLevel = curLevel;
+      m.refBar = refBar;
+      m.curBar = curBar;
+      m.who = who;
+      m.ssmt = isSsmt;
+      m.seenBar = barIdx;
+    }
+
+    function poScanSmtDir(ln, no, qLane, dir, barIdx) {
+      const n = ln.cs.length;
+      let found = 0;
+      const usedLv = [];
+      const cur = ln.cs[n - 1];
+      const rFirst = n - 2;
+      const rLast = Math.max(0, n - 1 - cfg.poSmtLookback);
+      for (let r = rFirst; r >= rLast; r--) {
+        const rf = ln.cs[r];
+        if (found < 2) {
+          let untouched = true;
+          if (r < n - 2) {
+            for (let j = r + 1; j <= n - 2; j++) {
+              const mj = ln.cs[j];
+              if (dir === -1 && mj.h >= rf.h) untouched = false;
+              if (dir === 1 && mj.l <= rf.l) untouched = false;
+            }
+          }
+          if (untouched) {
+            const chartTook = dir === -1 ? cur.h > rf.h : cur.l < rf.l;
+            let valid = 0, diverging = 0, who = '';
+            for (let k = 0; k < 4; k++) {
+              if (poAOn[k] && rf.ok[k] && cur.ok[k]) {
+                valid += 1;
+                const inv = poAInv[k];
+                let assetTook = false;
+                if (dir === -1) {
+                  assetTook = inv ? cur.al[k] < rf.al[k] : cur.ah[k] > rf.ah[k];
+                } else {
+                  assetTook = inv ? cur.ah[k] > rf.ah[k] : cur.al[k] < rf.al[k];
+                }
+                if (assetTook !== chartTook) {
+                  diverging += 1;
+                  who += (who.length > 0 ? '+' : '') + poALogos[k];
+                }
+              }
+            }
+            const diverged = valid > 0 && (cfg.poSmtAll ? diverging === valid : diverging > 0);
+            const refLv = dir === -1 ? rf.h : rf.l;
+            if (diverged && !poLevelUsed(usedLv, refLv)) {
+              found += 1;
+              usedLv.push(refLv);
+              const asSsmt = qLane && r === n - 2;
+              poUpsertSmt(no, dir, rf.startBar, cur.startBar, refLv, dir === -1 ? cur.h : cur.l, dir === -1 ? rf.hiBar : rf.loBar, dir === -1 ? cur.hiBar : cur.loBar, who, asSsmt, barIdx);
+            }
+          }
+        }
+      }
+    }
+
+    function poCleanSmt(barIdx, b) {
+      for (let i = poSmtMarks.length - 1; i >= 0; i--) {
+        const m = poSmtMarks[i];
+        const ln = poSmtLanes[m.lane - 1];
+        const n = ln.cs.length;
+        let drop = false;
+        if (n === 0 || !ln.active) {
+          drop = true;
+        } else {
+          const lastC = ln.cs[n - 1];
+          const oldestStart = ln.cs[Math.max(0, n - ln.count)].startBar;
+          const live = m.curStart === lastC.startBar;
+          const hiEnd = Math.max(m.refLevel, m.curLevel);
+          const loEnd = Math.min(m.refLevel, m.curLevel);
+          if (m.refStart < oldestStart) drop = true;
+          else if (live && m.seenBar !== barIdx) drop = true;
+          else if (!live && m.dir === -1 && b.h > hiEnd) drop = true;
+          else if (!live && m.dir === 1 && b.l < loEnd) drop = true;
+        }
+        if (drop) poSmtMarks.splice(i, 1);
+      }
+      const nd = poSmtMarks.length;
+      if (nd > 1) {
+        const dup = new Array(nd).fill(false);
+        for (let a = 0; a < nd; a++) {
+          const ma = poSmtMarks[a];
+          for (let k = 0; k < nd; k++) {
+            if (k !== a) {
+              const mb = poSmtMarks[k];
+              if (mb.dir === ma.dir && mb.refBar === ma.refBar && mb.curBar === ma.curBar &&
+                (mb.lane > ma.lane || (mb.lane === ma.lane && mb.ssmt && !ma.ssmt))) {
+                dup[a] = true;
+              }
+            }
+          }
+        }
+        for (let a = nd - 1; a >= 0; a--) {
+          if (dup[a]) poSmtMarks.splice(a, 1);
+        }
+      }
+      const cnt = new Array(16).fill(0);
+      for (let k = poSmtMarks.length - 1; k >= 0; k--) {
+        const mk = poSmtMarks[k];
+        const slotK = mk.lane + (mk.ssmt ? 8 : 0);
+        cnt[slotK] += 1;
+        if (cnt[slotK] > (mk.ssmt ? 2 : cfg.poSmtCycles)) poSmtMarks.splice(k, 1);
+      }
+      while (poSmtMarks.length > 50) poSmtMarks.shift();
+    }
+
+    function poSmtLatest(wantSsmt) {
+      let d = 0, ln = 0, best = -1;
+      for (let i = 0; i < poSmtMarks.length; i++) {
+        const m = poSmtMarks[i];
+        if (m.ssmt === wantSsmt && m.curBar > best) {
+          best = m.curBar;
+          d = m.dir;
+          ln = m.lane;
+        }
+      }
+      return { dir: d, lane: ln };
+    }
+
+    function poLinkCisd(rc, slot, cBar, cStart, cLvl, cTime) {
+      if (Number.isNaN(rc.mcBar[slot])) {
+        rc.mcBar[slot] = cBar;
+        rc.mcStart[slot] = cStart;
+        rc.mcLvl[slot] = cLvl;
+      }
+      if (slot === poSeqSlot && Number.isNaN(rc.cisdBar)) {
+        rc.cisdBar = cBar;
+        rc.cisdStartBar = cStart;
+        rc.cisdLevel = cLvl;
+        rc.cisdTime = cTime;
+        rc.cisdBrokeT = NaN;
+      }
+    }
+
+    function poAggStep(g, isNew, barIdx, b) {
+      let res = 0;
+      if (isNew && g.has && (Number.isNaN(g.doneBar) || g.doneBar !== barIdx)) {
+        g.doneBar = barIdx;
+        const d = poDir(g.o, g.c);
+        if (d === -1) {
+          if (g.prevDir === -1) g.bearLen += 1;
+          else { g.bearLen = 1; g.bearFirst = g.o; g.bearBar = g.startBar; }
+          g.bearLast = g.o;
+        }
+        if (d === 1) {
+          if (g.prevDir === 1) g.bullLen += 1;
+          else { g.bullLen = 1; g.bullFirst = g.o; g.bullBar = g.startBar; }
+          g.bullLast = g.o;
+        }
+        const bearLvl = cfg.poCisdSens === 'Sensitive' ? g.bearLast : g.bearFirst;
+        const bullLvl = cfg.poCisdSens === 'Sensitive' ? g.bullLast : g.bullFirst;
+        if (d === 1 && Number.isFinite(bearLvl) && g.bearLen >= cfg.poCisdMinRun && g.c > bearLvl && barIdx - g.bearBar <= 600) {
+          res = 1;
+          g.hitLvl = bearLvl;
+          g.hitStart = g.bearBar;
+          g.bearFirst = NaN; g.bearLast = NaN; g.bearLen = 0;
+        } else if (d === -1 && Number.isFinite(bullLvl) && g.bullLen >= cfg.poCisdMinRun && g.c < bullLvl && barIdx - g.bullBar <= 600) {
+          res = -1;
+          g.hitLvl = bullLvl;
+          g.hitStart = g.bullBar;
+          g.bullFirst = NaN; g.bullLast = NaN; g.bullLen = 0;
+        }
+        g.prevDir = d;
+      }
+      if (isNew) {
+        g.o = b.o; g.h = b.h; g.l = b.l; g.c = b.c;
+        g.startBar = barIdx;
+        g.has = true;
+      } else if (g.has) {
+        g.h = Math.max(g.h, b.h);
+        g.l = Math.min(g.l, b.l);
+        g.c = b.c;
+      }
+      return res;
+    }
+
+    function poOrdCount(side, c2Bar) {
+      let cnt = 0;
+      for (let i = 0; i < poTrades.length; i++) {
+        const q = poTrades[i];
+        if (q.side === side && q.c2Bar === c2Bar && q.status !== -2) cnt += 1;
+      }
+      return cnt;
+    }
+
+    function poOrdValidUntil(rc, kind, barT) {
+      const secMs = poSrcOk ? tfSeconds(poSrcLane.tf) * 1000 : 0;
+      const byBars = barT + chartMs * cfg.poOrdExpire;
+      let phaseEnd = NaN;
+      if (poSrcOk) {
+        if ((kind === 'C4' || rc.maxPhase >= 4) && Number.isFinite(rc.c4StartTime)) {
+          phaseEnd = poBucketCloseOf(rc.c4StartTime, poSrcLane.tf, cfg.poTz, cfg.poAnchorH, chartIsIntraday);
+        } else if (rc.maxPhase >= 3 && Number.isFinite(rc.c3StartTime)) {
+          phaseEnd = poBucketCloseOf(rc.c3StartTime, poSrcLane.tf, cfg.poTz, cfg.poAnchorH, chartIsIntraday);
+        } else if (Number.isFinite(rc.c2StartTime)) {
+          phaseEnd = poBucketCloseOf(rc.c2StartTime, poSrcLane.tf, cfg.poTz, cfg.poAnchorH, chartIsIntraday) + secMs;
+        }
+      }
+      return Number.isFinite(phaseEnd) ? Math.min(byBars, phaseEnd) : byBars;
+    }
+
+    function poZoneEntry(side, top, bot, curClose) {
+      let e = (top + bot) / 2.0;
+      if (cfg.poOrdEntryMode === 'Market') e = curClose;
+      else if (cfg.poOrdEntryMode === 'Near edge') e = side === 1 ? top : bot;
+      else if (cfg.poOrdEntryMode === 'Far edge') e = side === 1 ? bot : top;
+      if (cfg.poOrdEntryMode !== 'Market') {
+        e = side === 1 ? Math.min(e, curClose) : Math.max(e, curClose);
+      }
+      return e;
+    }
+
+    function poMakeTrade(rc, kind, entry0, barIdx, barT, atr14) {
+      if (!cfg.poOrdOn || !Number.isFinite(entry0) || !Number.isFinite(rc.c2Wick) || !Number.isFinite(rc.c2Rng)) return null;
+      if (poOrdCount(rc.side, rc.c2StartBar) >= cfg.poOrdMaxPer) return null;
+      const slip = cfg.poOrdSlip * mintick;
+      const market = kind === 'CISD' || cfg.poOrdEntryMode === 'Market';
+      const entry = market ? entry0 + rc.side * slip : entry0;
+      const buf = rc.c2Rng * cfg.poOrdSlBuf / 100.0 + slip;
+      const slRaw = rc.side === 1 ? rc.c2Wick - buf : rc.c2Wick + buf;
+      const atrF = cfg.poSlAtrFloor > 0 && Number.isFinite(atr14) ? atr14 * cfg.poSlAtrFloor : 0.0;
+      const sl = rc.side === 1 ? Math.min(slRaw, entry - atrF) : Math.max(slRaw, entry + atrF);
+      const risk = (entry - sl) * rc.side;
+      const riskOk = risk > mintick * 2 && (cfg.poOrdMaxRiskPct <= 0 || risk <= entry * cfg.poOrdMaxRiskPct / 100.0);
+      if (!riskOk) return null;
+
+      let tp1 = entry + rc.side * risk * cfg.poOrdTp1Rr;
+      const minTpDist = risk * Math.max(0.5, cfg.poOrdMinRr);
+      if (cfg.poOrdTp1Mode === 'C1 midpoint') {
+        const c1m = (rc.c1Hi + rc.c1Lo) / 2.0;
+        if ((c1m - entry) * rc.side >= minTpDist) tp1 = c1m;
+      } else if (cfg.poOrdTp1Mode === 'C1 opposite extreme') {
+        const c1o = rc.side === 1 ? rc.c1Hi : rc.c1Lo;
+        if ((c1o - entry) * rc.side >= minTpDist) tp1 = c1o;
+      }
+
+      let tp2 = entry + rc.side * risk * cfg.poOrdTp2Rr;
+      if (cfg.poOrdTp2Mode === 'C1 opposite extreme') {
+        const c1o2 = rc.side === 1 ? rc.c1Hi : rc.c1Lo;
+        if ((c1o2 - tp1) * rc.side > 0) tp2 = c1o2;
+      }
+      if ((tp2 - tp1) * rc.side <= 0) tp2 = tp1 + rc.side * risk;
+
+      if ((tp1 - entry) * rc.side >= risk * cfg.poOrdMinRr) {
+        const tr = {
+          id: `po3_${poTrades.length + 1}`,
+          side: rc.side,
+          kind,
+          entry, sl, tp1, tp2,
+          sigBar: barIdx,
+          sigTime: barT,
+          fillBar: NaN,
+          fillTime: NaN,
+          tp1Bar: NaN,
+          tp1Time: NaN,
+          endTime: NaN,
+          status: 0, // 0 pending, 1 open, 2 TP1 runner at BE, 3 TP2, 4 BE after TP1, -1 SL, -2 cancelled
+          c2Bar: rc.c2StartBar,
+          expT: poOrdValidUntil(rc, kind, barT)
+        };
+        poTrades.push(tr);
+        while (poTrades.length > 300) poTrades.shift();
+        return tr;
+      }
+      return null;
+    }
+
+    function poOrdStep(barIdx, b) {
+      for (let i = 0; i < poTrades.length; i++) {
+        const t = poTrades[i];
+        const bull = t.side === 1;
+        if (t.status === 0) {
+          const canFill = t.kind === 'CISD' || cfg.poOrdEntryMode === 'Market' || barIdx > t.sigBar;
+          const touch = bull ? b.l <= t.entry : b.h >= t.entry;
+          const away = bull ? b.h >= t.tp1 : b.l <= t.tp1;
+          const stale = barIdx - t.sigBar > cfg.poOrdExpire;
+          const expired = Number.isFinite(t.expT) && b.t >= t.expT;
+          const slGone = bull ? b.l <= t.sl : b.h >= t.sl;
+          let recDead = true;
+          const rIdx = poFindRec(t.side, t.c2Bar);
+          if (rIdx >= 0) {
+            const rq = poRecs[rIdx];
+            recDead = !rq.alive || (t.kind === 'C3' && rq.spot3Dead) || (t.kind === 'C4' && rq.spot4Dead);
+          }
+          const mktNow = (t.kind === 'CISD' || cfg.poOrdEntryMode === 'Market') && t.sigBar === barIdx;
+          const doFill = canFill && touch && !expired && (mktNow || !recDead);
+          if (doFill) {
+            t.status = 1;
+            t.fillBar = barIdx;
+            t.fillTime = b.t;
+            if (t.kind !== 'CISD' && cfg.poOrdEntryMode !== 'Market' && (bull ? b.l <= t.sl : b.h >= t.sl)) {
+              t.status = -1;
+              t.endTime = b.t;
+              alertLog.push({ t: b.t, bar: barIdx, kind: 'SL', side: t.side, price: t.sl, text: `${bull ? 'BUY' : 'SELL'} ${t.kind} SL ✗ @ ${fmtPrice(t.sl, digits)}` });
+            } else {
+              alertLog.push({ t: b.t, bar: barIdx, kind: 'FILL', side: t.side, price: t.entry, text: `${bull ? 'BUY' : 'SELL'} ${t.kind} Filled @ ${fmtPrice(t.entry, digits)}` });
+            }
+          } else if (away || stale || slGone || recDead || expired) {
+            t.status = -2;
+            t.endTime = b.t;
+          }
+        } else if (t.status === 1 && barIdx > t.fillBar) {
+          const slHit = bull ? b.l <= t.sl : b.h >= t.sl;
+          const tp1Hit = bull ? b.h >= t.tp1 : b.l <= t.tp1;
+          const tp2Hit = bull ? b.h >= t.tp2 : b.l <= t.tp2;
+          if (slHit) {
+            t.status = -1;
+            t.endTime = b.t;
+            alertLog.push({ t: b.t, bar: barIdx, kind: 'SL', side: t.side, price: t.sl, text: `${bull ? 'BUY' : 'SELL'} ${t.kind} SL ✗ @ ${fmtPrice(t.sl, digits)}` });
+          } else if (tp2Hit) {
+            t.status = 3;
+            if (Number.isNaN(t.tp1Time)) {
+              t.tp1Bar = barIdx;
+              t.tp1Time = b.t;
+            }
+            t.endTime = b.t;
+            alertLog.push({ t: b.t, bar: barIdx, kind: 'TP2', side: t.side, price: t.tp2, text: `${bull ? 'BUY' : 'SELL'} ${t.kind} TP2 ✓ @ ${fmtPrice(t.tp2, digits)}` });
+          } else if (tp1Hit) {
+            t.status = 2;
+            t.tp1Bar = barIdx;
+            t.tp1Time = b.t;
+            alertLog.push({ t: b.t, bar: barIdx, kind: 'TP1', side: t.side, price: t.tp1, text: `${bull ? 'BUY' : 'SELL'} ${t.kind} TP1 ✓ (SL → BE)` });
+          }
+        } else if (t.status === 2 && barIdx > t.tp1Bar) {
+          const beHit = bull ? b.l <= t.entry : b.h >= t.entry;
+          const tp2Hit2 = bull ? b.h >= t.tp2 : b.l <= t.tp2;
+          if (beHit) {
+            t.status = 4;
+            t.endTime = b.t;
+            alertLog.push({ t: b.t, bar: barIdx, kind: 'BE', side: t.side, price: t.entry, text: `${bull ? 'BUY' : 'SELL'} ${t.kind} closed at BE @ ${fmtPrice(t.entry, digits)}` });
+          } else if (tp2Hit2) {
+            t.status = 3;
+            t.endTime = b.t;
+            alertLog.push({ t: b.t, bar: barIdx, kind: 'TP2', side: t.side, price: t.tp2, text: `${bull ? 'BUY' : 'SELL'} ${t.kind} TP2 ✓ @ ${fmtPrice(t.tp2, digits)}` });
+          }
+        }
+      }
+    }
+
+    // Track previous buckets for change detection
+    let prevBk1 = NaN, prevBk2 = NaN, prevBk3 = NaN;
+    let prevDayBk = NaN, prevWkBk = NaN;
+    let prevSmtBks = new Array(7).fill(NaN);
+    let prevVOpenBk = NaN;
+    let prevAgg3Bk = NaN, prevAgg5Bk = NaN;
+
+    let poSsmtDir = 0, poSmtDirLive = 0, poSmtLaneLive = 0;
+    let poDisp = { side: 0, i1: NaN, i2: NaN, phase: 0, closedIn: false, twoSided: false, alive: false };
+    let poPending = false;
+    let poSeqBear = { side: -1, i1: NaN, i2: NaN, phase: 0, closedIn: false, twoSided: false, alive: false };
+    let poSeqBull = { side: 1, i1: NaN, i2: NaN, phase: 0, closedIn: false, twoSided: false, alive: false };
+
+    function poAllowDir(dir) {
+      if (cfg.poSsmtBias === 'Bullish only') return dir === 1;
+      if (cfg.poSsmtBias === 'Bearish only') return dir === -1;
+      if (cfg.poSsmtBias === 'Auto-Filter') return poSsmtDir === 0 || poSsmtDir === dir;
+      return true;
+    }
+
+    function poRecVisible(rc) {
+      if (rc.side === -1 && cfg.poProfileBias === 'Bullish only') return false;
+      if (rc.side === 1 && cfg.poProfileBias === 'Bearish only') return false;
+      if (rc.alive && !poAllowDir(rc.side)) return false;
+      if (cfg.poPspOnly && !rc.psp) return false;
+      if (rc.twoSided && cfg.poSeqGate === 'Wait for xC2') {
+        return rc.alive ? !poOtherSideAlive(rc) : rc.maxPhase >= 4;
+      }
+      return true;
+    }
+
+    function poCisdOrdReady(rc, barIdx) {
+      let ok = cfg.poOrdCisd && rc.alertCisd && !rc.cisdTried && Number.isNaN(rc.cisdBrokeT) && rc.alive && !Number.isNaN(rc.cisdBar);
+      if (ok) ok = poRecVisible(rc);
+      if (ok) {
+        if (cfg.poOrdCisdWait) {
+          ok = rc.maxPhase >= 3 && !Number.isNaN(rc.c3StartBar) && (barIdx - Math.max(rc.c3StartBar, rc.cisdBar) <= cfg.poOrdLate);
+        } else {
+          ok = barIdx - rc.cisdBar <= cfg.poOrdLate;
+        }
+      }
+      if (ok && cfg.poOrdGate) ok = poSpotOk(rc);
+      return ok;
+    }
+
+    // ── Main bar-by-bar execution loop ──────────────────────────────────────
+    for (let i = 0; i < bars.length; i++) {
+      const b = bars[i];
+      const isLast = i === bars.length - 1;
+      // Bar terakhir dianggap closed bila waktu tutupnya sudah lewat (sebelumnya selalu 'unconfirmed'
+      // sehingga CISD/C3/C4 pada bar yang sudah close baru muncul terlambat & tidak cocok dengan indikator)
+      const barCloseT = Number.isFinite(b.tc) ? b.tc : (b.t + chartSec * 1000 - 1);
+      const isConfirmed = !isLast || Boolean(params.lastBarConfirmed) || nowMs > barCloseT;
+      const peerData = getPeerOhlc(b.t);
+
+      // Lane buckets
+      const bk1 = poLaneOk1 ? poBucket(b.t, poTf1, cfg.poTz, cfg.poAnchorH) : NaN;
+      const bk2 = poLaneOk2 ? poBucket(b.t, poTf2, cfg.poTz, cfg.poAnchorH) : NaN;
+      const bk3 = poLaneOk3 ? poBucket(b.t, poTf3, cfg.poTz, cfg.poAnchorH) : NaN;
+
+      const poNew1 = poLaneOk1 && (chartIsIntraday && tfSeconds(poTf1) < 86400 ? (Number.isNaN(prevBk1) || bk1 !== prevBk1) : (Math.floor(b.t / (tfSeconds(poTf1) * 1000)) !== prevBk1));
+      const poNew2 = poLaneOk2 && (chartIsIntraday && tfSeconds(poTf2) < 86400 ? (Number.isNaN(prevBk2) || bk2 !== prevBk2) : (Math.floor(b.t / (tfSeconds(poTf2) * 1000)) !== prevBk2));
+      const poNew3 = poLaneOk3 && (chartIsIntraday && tfSeconds(poTf3) < 86400 ? (Number.isNaN(prevBk3) || bk3 !== prevBk3) : (Math.floor(b.t / (tfSeconds(poTf3) * 1000)) !== prevBk3));
+
+      prevBk1 = chartIsIntraday && tfSeconds(poTf1) < 86400 ? bk1 : Math.floor(b.t / ((tfSeconds(poTf1) || 1) * 1000));
+      prevBk2 = chartIsIntraday && tfSeconds(poTf2) < 86400 ? bk2 : Math.floor(b.t / ((tfSeconds(poTf2) || 1) * 1000));
+      prevBk3 = chartIsIntraday && tfSeconds(poTf3) < 86400 ? bk3 : Math.floor(b.t / ((tfSeconds(poTf3) || 1) * 1000));
+
+      ingestCandle(poLanes[0], poNew1, i, b, peerData);
+      ingestCandle(poLanes[1], poNew2, i, b, peerData);
+      ingestCandle(poLanes[2], poNew3, i, b, peerData);
+
+      // HTF Liquidity scan
+      const newFlags = [poNew1, poNew2, poNew3];
+      for (let lnNo = 1; lnNo <= 3; lnNo++) {
+        const ln = poLanes[lnNo - 1];
+        const nl = ln.cs.length;
+        if (newFlags[lnNo - 1] && ln.active && nl >= 4) {
+          const ca = ln.cs[nl - 4], cc = ln.cs[nl - 3], cb = ln.cs[nl - 2];
+          if (cc.h > ca.h && cc.h > cb.h) {
+            const tHi = bars[cc.hiBar] ? bars[cc.hiBar].t : cc.startTime;
+            if (!poLiqs.some(q => q.lane === lnNo && q.hi && q.t === tHi)) {
+              poLiqs.push({ lane: lnNo, hi: true, level: cc.h, t: tHi, sweptT: NaN });
+              while (poLiqs.length > 40) poLiqs.shift();
+            }
+          }
+          if (cc.l < ca.l && cc.l < cb.l) {
+            const tLo = bars[cc.loBar] ? bars[cc.loBar].t : cc.startTime;
+            if (!poLiqs.some(q => q.lane === lnNo && !q.hi && q.t === tLo)) {
+              poLiqs.push({ lane: lnNo, hi: false, level: cc.l, t: tLo, sweptT: NaN });
+              while (poLiqs.length > 40) poLiqs.shift();
+            }
+          }
+        }
+      }
+      for (let qi = 0; qi < poLiqs.length; qi++) {
+        const q = poLiqs[qi];
+        if (Number.isNaN(q.sweptT) && b.t > q.t && (q.hi ? b.h > q.level : b.l < q.level)) {
+          q.sweptT = b.t;
+        }
+      }
+
+      // Po3 sequence evaluation
+      poSeqBear = { side: -1, i1: NaN, i2: NaN, phase: 0, closedIn: false, twoSided: false, alive: false };
+      poSeqBull = { side: 1, i1: NaN, i2: NaN, phase: 0, closedIn: false, twoSided: false, alive: false };
+      if (poSrcOk) {
+        poSeqBear = poEvalSide(poSrcLane.cs, -1);
+        poSeqBull = poEvalSide(poSrcLane.cs, 1);
+        if (poSeqBear.alive && poSeqBull.alive && poSeqBear.i2 !== poSeqBull.i2) {
+          const hiSq = poSeqBear.i2 > poSeqBull.i2 ? poSeqBear : poSeqBull;
+          const loSq = poSeqBear.i2 > poSeqBull.i2 ? poSeqBull : poSeqBear;
+          if (hiSq.i2 <= loSq.i2 + 2) hiSq.alive = false;
+        }
+        poSyncRecs(poSrcLane, poSeqBear, b.t);
+        poSyncRecs(poSrcLane, poSeqBull, b.t);
+      } else {
+        for (let r = 0; r < poRecs.length; r++) {
+          if (poRecs[r].alive) poRecs[r].endTime = b.t;
+          poRecs[r].alive = false;
+        }
+      }
+
+      // SMT / SSMT Lanes
+      if (cfg.po3ShowSmt) {
+        for (let slIdx = 0; slIdx < 7; slIdx++) {
+          const sl = poSmtLanes[slIdx];
+          if (!sl.active) continue;
+          const tf = sl.tf;
+          const useAnch = chartIsIntraday && (tf === '90' || tf === '240' || tf === '360');
+          const curBk = useAnch ? poBucket(b.t, tf, cfg.poTz, cfg.poAnchorH) : Math.floor(b.t / (tfSeconds(tf) * 1000));
+          const isNew = Number.isNaN(prevSmtBks[slIdx]) || curBk !== prevSmtBks[slIdx];
+          prevSmtBks[slIdx] = curBk;
+          ingestCandle(sl, isNew, i, b, peerData);
+          if (sl.cs.length >= 2) {
+            const qLane = cfg.poSsmtOn && poIsQuarterTf(sl.tf);
+            poScanSmtDir(sl, slIdx + 1, qLane, -1, i);
+            poScanSmtDir(sl, slIdx + 1, qLane, 1, i);
+          }
+        }
+        poCleanSmt(i, b);
+        poSsmtDir = poSmtLatest(true).dir;
+        const smtLive = poSmtLatest(false);
+        poSmtDirLive = smtLive.dir;
+        poSmtLaneLive = smtLive.lane;
+      } else {
+        poSmtMarks.length = 0;
+        poSsmtDir = 0; poSmtDirLive = 0; poSmtLaneLive = 0;
+      }
+
+      // Active visible sequence selection
+      const poBearVis = poSeqBear.alive && cfg.poProfileBias !== 'Bullish only' && poAllowDir(-1);
+      const poBullVis = poSeqBull.alive && cfg.poProfileBias !== 'Bearish only' && poAllowDir(1);
+      poPending = false;
+      poDisp = { side: 0, i1: NaN, i2: NaN, phase: 0, closedIn: false, twoSided: false, alive: false };
+      if (poBearVis && poBullVis) {
+        if (poSeqBear.i2 === poSeqBull.i2) {
+          if (cfg.poSeqGate === 'Immediate') poDisp = poSeqBear;
+          else poPending = true;
+        } else {
+          poDisp = poSeqBear.i2 > poSeqBull.i2 ? poSeqBear : poSeqBull;
+        }
+      } else if (poBearVis) {
+        poDisp = poSeqBear;
+      } else if (poBullVis) {
+        poDisp = poSeqBull;
+      }
+
+      // Chart CISD (on confirmed bar close)
+      let poCisdNewBull = false, poCisdNewBear = false;
+      if (isConfirmed) {
+        const prevB = i > 0 ? bars[i - 1] : null;
+        if (b.c < b.o) {
+          if (prevB && prevB.c < prevB.o) poBearRunLen += 1;
+          else { poBearRunLen = 1; poBearRunFirst = b.o; poBearRunBar = i; }
+          poBearRunLast = b.o;
+        }
+        if (b.c > b.o) {
+          if (prevB && prevB.c > prevB.o) poBullRunLen += 1;
+          else { poBullRunLen = 1; poBullRunFirst = b.o; poBullRunBar = i; }
+          poBullRunLast = b.o;
+        }
+        if (cfg.poCisdFilterInv) {
+          for (let ci = poCisds.length - 1; ci >= 0; ci--) {
+            const cz = poCisds[ci];
+            if (cz.confirmBar !== i && (cz.bull ? b.c < cz.level : b.c > cz.level)) {
+              poCisds.splice(ci, 1);
+            }
+          }
+        }
+        const poBearLvl = cfg.poCisdSens === 'Sensitive' ? poBearRunLast : poBearRunFirst;
+        if (b.c > b.o && Number.isFinite(poBearLvl) && poBearRunLen >= cfg.poCisdMinRun && b.c > poBearLvl &&
+          (i - poBearRunBar) <= 60 && !poCisds.some(cz => cz.bull && cz.confirmBar === i)) {
+          poCisds.push({ bull: true, startBar: poBearRunBar, level: poBearLvl, confirmBar: i, time: b.t });
+          poCisdNewBull = true;
+          poBearRunFirst = NaN; poBearRunLast = NaN; poBearRunLen = 0;
+        }
+        const poBullLvl = cfg.poCisdSens === 'Sensitive' ? poBullRunLast : poBullRunFirst;
+        if (b.c < b.o && Number.isFinite(poBullLvl) && poBullRunLen >= cfg.poCisdMinRun && b.c < poBullLvl &&
+          (i - poBullRunBar) <= 60 && !poCisds.some(cz => !cz.bull && cz.confirmBar === i)) {
+          poCisds.push({ bull: false, startBar: poBullRunBar, level: poBullLvl, confirmBar: i, time: b.t });
+          poCisdNewBear = true;
+          poBullRunFirst = NaN; poBullRunLast = NaN; poBullRunLen = 0;
+        }
+        while (poCisds.length > cfg.poCisdMax) poCisds.shift();
+      }
+
+      if ((poCisdNewBull || poCisdNewBear) && poRecs.length > 0) {
+        const nc = poCisds[poCisds.length - 1];
+        const ncSide = nc.bull ? 1 : -1;
+        for (let r = 0; r < poRecs.length; r++) {
+          const rc = poRecs[r];
+          if (rc.alive && rc.side === ncSide && !Number.isNaN(rc.c2ExtBar) && i > rc.c2ExtBar) {
+            poLinkCisd(rc, 0, i, nc.startBar, nc.level, b.t);
+          }
+        }
+      }
+
+      // Check CISD break & SMT inside C2 & T-Spot kills & Displacement
+      const srcSec = poSrcOk ? tfSeconds(poSrcLane.tf) : NaN;
+      for (let r = 0; r < poRecs.length; r++) {
+        const rc = poRecs[r];
+        if (!Number.isNaN(rc.cisdBar) && Number.isNaN(rc.cisdBrokeT) && i > rc.cisdBar) {
+          if (rc.side === 1 ? b.c < rc.cisdLevel : b.c > rc.cisdLevel) rc.cisdBrokeT = b.t;
+        }
+        if (!rc.smt && rc.alive && Number.isFinite(srcSec) && poSmtMarks.length > 0) {
+          for (let j = 0; j < poSmtMarks.length; j++) {
+            const m = poSmtMarks[j];
+            const inC2 = m.curBar >= rc.c2StartBar && (Number.isNaN(rc.c3StartBar) || m.curBar < rc.c3StartBar);
+            if (m.dir === rc.side && inC2 && tfSeconds(poSmtLanes[m.lane - 1].tf) <= srcSec) {
+              rc.smt = true;
+            }
+          }
+        }
+        if (cfg.poSpotStrict !== 'Open') {
+          if (rc.maxPhase >= 3 && !rc.spot3Dead && Number.isFinite(rc.c3StartTime) && b.t >= rc.c3StartTime) {
+            const [t3, b3] = poSpotZone(rc, 3);
+            if (Number.isFinite(t3) && (rc.side === 1 ? b.c < b3 : b.c > t3)) rc.spot3Dead = true;
+          }
+          if (rc.maxPhase >= 4 && !rc.spot4Dead && Number.isFinite(rc.c4StartTime) && b.t >= rc.c4StartTime) {
+            const [t4, b4] = poSpotZone(rc, 4);
+            if (Number.isFinite(t4) && (rc.side === 1 ? b.c < b4 : b.c > t4)) rc.spot4Dead = true;
+          }
+        }
+        if (isConfirmed) {
+          if (rc.maxPhase >= 3 && Number.isNaN(rc.c3LeftBar) && Number.isFinite(rc.c3StartTime) && b.t >= rc.c3StartTime) {
+            const [l3t, l3b] = poSpotZone(rc, 3);
+            if (Number.isFinite(l3t) && (rc.side === 1 ? b.c > l3t : b.c < l3b)) rc.c3LeftBar = i;
+          }
+          if (rc.maxPhase >= 4 && Number.isNaN(rc.c4LeftBar) && Number.isFinite(rc.c4StartTime) && b.t >= rc.c4StartTime) {
+            const [l4t, l4b] = poSpotZone(rc, 4);
+            if (Number.isFinite(l4t) && (rc.side === 1 ? b.c > l4t : b.c < l4b)) rc.c4LeftBar = i;
+          }
+        }
+      }
+
+      // Signal detection: CISD
+      for (let r = 0; r < poRecs.length; r++) {
+        const rc = poRecs[r];
+        let sigHere = false;
+        if (isConfirmed && rc.alive && !Number.isNaN(rc.cisdBar) && !rc.alertCisd && (i - rc.cisdBar <= 2) && poRecVisible(rc)) {
+          rc.alertCisd = true;
+          sigHere = true;
+          signalMarkers.push({ bar: i, t: b.t, side: rc.side, kind: 'CISD', level: rc.cisdLevel });
+          alertLog.push({ t: b.t, bar: i, kind: 'CISD', side: rc.side, price: b.c, text: `Po3 CISD ${rc.side === 1 ? 'BULL' : 'BEAR'} @ ${fmtPrice(rc.cisdLevel, digits)}` });
+        }
+        if (isConfirmed && poCisdOrdReady(rc, i)) {
+          rc.cisdTried = true;
+          const tn = poMakeTrade(rc, 'CISD', b.c, i, b.t, atrArr[i]);
+          if (tn && !sigHere) {
+            signalMarkers.push({ bar: i, t: b.t, side: tn.side, kind: 'CISD ORD', level: tn.entry });
+            alertLog.push({ t: b.t, bar: i, kind: 'CISD ORD', side: tn.side, price: tn.entry, text: `Po3 CISD ORDER ${tn.side === 1 ? 'BUY' : 'SELL'} @ ${fmtPrice(tn.entry, digits)}` });
+          }
+        }
+      }
+
+      // Signal detection: C3 & C4 T-Spot
+      const poConfOk = isConfirmed || (!cfg.poOrdC34Conf && !cfg.poSigCloseDir);
+      if (poConfOk) {
+        for (let r = 0; r < poRecs.length; r++) {
+          const rc = poRecs[r];
+          if (rc.alive && poRecVisible(rc) && poSpotOk(rc)) {
+            const dirOk = !cfg.poSigCloseDir || (rc.side === 1 ? b.c > b.o : b.c < b.o);
+            const rng = b.h - b.l;
+            const wickOk = cfg.poSigWickPct <= 0 || rng <= 0 ||
+              (rc.side === 1 ? (Math.min(b.o, b.c) - b.l) : (b.h - Math.max(b.o, b.c))) >= rng * cfg.poSigWickPct / 100.0;
+
+            if (rc.maxPhase === 3 && !rc.alertC3 && !rc.spot3Dead && Number.isFinite(rc.c3StartTime) && b.t >= rc.c3StartTime &&
+              (!cfg.poReqLeave || (!Number.isNaN(rc.c3LeftBar) && i > rc.c3LeftBar))) {
+              const [t3, b3] = poSpotZone(rc, 3);
+              if (Number.isFinite(t3) && b.l <= t3 && b.h >= b3 && dirOk && wickOk) {
+                rc.alertC3 = true;
+                rc.sigC3T = b.t;
+                signalMarkers.push({ bar: i, t: b.t, side: rc.side, kind: 'C3', level: rc.side === 1 ? b.l : b.h });
+                alertLog.push({ t: b.t, bar: i, kind: 'C3', side: rc.side, price: b.c, text: `Po3 C3 Entry ${rc.side === 1 ? 'BULL' : 'BEAR'} zone ${fmtPrice(b3, digits)}–${fmtPrice(t3, digits)}` });
+                if (cfg.poOrdC3) poMakeTrade(rc, 'C3', poZoneEntry(rc.side, t3, b3, b.c), i, b.t, atrArr[i]);
+              }
+            }
+            if (rc.maxPhase >= 4 && !rc.alertC4 && !rc.spot4Dead && Number.isFinite(rc.c4StartTime) && b.t >= rc.c4StartTime &&
+              (!cfg.poReqLeave || (!Number.isNaN(rc.c4LeftBar) && i > rc.c4LeftBar))) {
+              const [t4, b4] = poSpotZone(rc, 4);
+              if (Number.isFinite(t4) && b.l <= t4 && b.h >= b4 && dirOk && wickOk) {
+                rc.alertC4 = true;
+                rc.sigC4T = b.t;
+                signalMarkers.push({ bar: i, t: b.t, side: rc.side, kind: 'C4', level: rc.side === 1 ? b.l : b.h });
+                alertLog.push({ t: b.t, bar: i, kind: 'C4', side: rc.side, price: b.c, text: `Po3 C4 Add ${rc.side === 1 ? 'BULL' : 'BEAR'} zone ${fmtPrice(b4, digits)}–${fmtPrice(t4, digits)}` });
+                if (cfg.poOrdC4) poMakeTrade(rc, 'C4', poZoneEntry(rc.side, t4, b4, b.c), i, b.t, atrArr[i]);
+              }
+            }
+          }
+        }
+      }
+
+      // Order state machine
+      poOrdStep(i, b);
+
+      // 3m / 5m MTF CISD aggregation
+      if (poAgg3On) {
+        const bk3m = Math.floor(b.t / 180000);
+        const new3m = Number.isNaN(prevAgg3Bk) || bk3m !== prevAgg3Bk;
+        prevAgg3Bk = bk3m;
+        const d3 = poAggStep(poAgg3, new3m, i, b);
+        if (d3 !== 0) {
+          for (let r = 0; r < poRecs.length; r++) {
+            const rc = poRecs[r];
+            if (rc.alive && rc.side === d3 && !Number.isNaN(rc.c2ExtBar) && (i - 1 > rc.c2ExtBar)) {
+              poLinkCisd(rc, 1, i - 1, poAgg3.hitStart, poAgg3.hitLvl, bars[i - 1] ? bars[i - 1].t : b.t);
+            }
+          }
+        }
+      }
+      if (poAgg5On) {
+        const bk5m = Math.floor(b.t / 300000);
+        const new5m = Number.isNaN(prevAgg5Bk) || bk5m !== prevAgg5Bk;
+        prevAgg5Bk = bk5m;
+        const d5 = poAggStep(poAgg5, new5m, i, b);
+        if (d5 !== 0) {
+          for (let r = 0; r < poRecs.length; r++) {
+            const rc = poRecs[r];
+            if (rc.alive && rc.side === d5 && !Number.isNaN(rc.c2ExtBar) && (i - 1 > rc.c2ExtBar)) {
+              poLinkCisd(rc, 2, i - 1, poAgg5.hitStart, poAgg5.hitLvl, bars[i - 1] ? bars[i - 1].t : b.t);
+            }
+          }
+        }
+      }
+
+      // Entry FVGs
+      if (cfg.po3ShowEFvg && i > 3 && poRecs.length > 0) {
+        const fvgBull = bars[i - 1].l > bars[i - 3].h;
+        const fvgBear = bars[i - 1].h < bars[i - 3].l;
+        if (fvgBull || fvgBear) {
+          const fTop = fvgBull ? bars[i - 1].l : bars[i - 3].l;
+          const fBot = fvgBull ? bars[i - 3].h : bars[i - 1].h;
+          const fSide = fvgBull ? 1 : -1;
+          const lifeMs = tfSeconds(cfg.poEFvgLife) * 1000;
+          const curClose = Math.ceil((b.t + 1) / lifeMs) * lifeMs;
+          const endT = curClose + lifeMs;
+          const addEFvg = (t1, top, bot, bull, disp) => {
+            if (!poEFvgs.some(f => f.t1 === t1 && f.bull === bull)) {
+              poEFvgs.push({ t1, top, bot, bull, endT, disp, bar1: i - 3 });
+              while (poEFvgs.length > 20) poEFvgs.shift();
+            }
+          };
+          for (let r = 0; r < poRecs.length; r++) {
+            const rc = poRecs[r];
+            if (rc.alive && rc.side === fSide && !Number.isNaN(rc.c2ExtBar)) {
+              const inMove = (i - 3 >= rc.c2ExtBar) && (Number.isNaN(rc.cisdBar) || (i - 1 <= rc.cisdBar + 2));
+              if (cfg.poEFvgDisp && !rc.dispFvg && inMove) {
+                rc.dispFvg = true;
+                addEFvg(bars[i - 3].t, fTop, fBot, fvgBull, true);
+              }
+              if (cfg.poEFvgSpot && rc.maxPhase >= 3 && poSpotOk(rc)) {
+                const ph = rc.maxPhase >= 4 ? 4 : 3;
+                const dead = ph === 4 ? rc.spot4Dead : rc.spot3Dead;
+                const [zT, zB] = poSpotZone(rc, ph);
+                if (!dead && Number.isFinite(zT) && fTop >= zB && fBot <= zT) {
+                  addEFvg(bars[i - 3].t, fTop, fBot, fvgBull, false);
+                }
+              }
+            }
+          }
+        }
+      }
+      for (let ei = poEFvgs.length - 1; ei >= 0; ei--) {
+        if (b.t >= poEFvgs[ei].endT) poEFvgs.splice(ei, 1);
+      }
+
+      // Key levels (Daily / Weekly / Custom Opens)
+      if (chartIsIntraday) {
+        const dayBk = Math.floor(b.t / 86400000);
+        const dayNew = Number.isNaN(prevDayBk) || dayBk !== prevDayBk;
+        prevDayBk = dayBk;
+        // Monday 00:00 UTC week boundary (1970-01-01 was Thursday, +3 days aligns to Monday)
+        const wkBk = Math.floor((b.t + 3 * 86400000) / 604800000);
+        const wkNew = Number.isNaN(prevWkBk) || wkBk !== prevWkBk;
+        prevWkBk = wkBk;
+
+        if (dayNew) {
+          poPdh = poDayHi; poPdhT = poDayHiT;
+          poPdl = poDayLo; poPdlT = poDayLoT;
+          poDayHi = b.h; poDayHiT = b.t;
+          poDayLo = b.l; poDayLoT = b.t;
+          poDayOpen = b.o; poDayOpenT = b.t;
+        } else {
+          if (Number.isNaN(poDayHi) || b.h > poDayHi) { poDayHi = b.h; poDayHiT = b.t; }
+          if (Number.isNaN(poDayLo) || b.l < poDayLo) { poDayLo = b.l; poDayLoT = b.t; }
+        }
+        if (wkNew) { poWkOpen = b.o; poWkOpenT = b.t; }
+
+        if (chartSec <= 3600) {
+          const nyPt = getTzParts(b.t, cfg.poTz);
+          const off = getTzOffsetMs(b.t, cfg.poTz);
+          const bClose = b.t + chartMs;
+          for (let k = 0; k < 5; k++) {
+            if (dayNew) { poCoP[k] = NaN; poCoT[k] = NaN; }
+            if (poCoOn[k] && poCoSess[k] && poCoSess[k].length >= 4) {
+              const hh = Number(poCoSess[k].slice(0, 2));
+              const mm = Number(poCoSess[k].slice(2, 4));
+              const ts = Date.UTC(nyPt.year, nyPt.month - 1, nyPt.day, hh, mm, 0) - off;
+              if (b.t <= ts && ts < bClose) {
+                poCoP[k] = b.o;
+                poCoT[k] = b.t;
+              }
+            }
+          }
+        }
+      }
+
+      // Profile candle open & Vertical opens
+      const poSrcNew = poSrcNo === 1 ? poNew1 : poSrcNo === 2 ? poNew2 : poSrcNo === 3 ? poNew3 : false;
+      if (poSrcOk && poSrcNew) {
+        poSrcOpenBar = i;
+        poSrcOpenTime = b.t;
+        poSrcOpenPrice = b.o;
+      }
+      const vOpenNew = poVOpenOwn
+        ? (Number.isNaN(prevVOpenBk) || Math.floor(b.t / (tfSeconds(cfg.poVOpenTfIn) * 1000)) !== prevVOpenBk)
+        : poSrcNew;
+      if (poVOpenOwn) prevVOpenBk = Math.floor(b.t / (tfSeconds(cfg.poVOpenTfIn) * 1000));
+      if ((poVOpenOwn || poSrcOk) && vOpenNew && (poOpens.length === 0 || poOpens[poOpens.length - 1].bar !== i)) {
+        poOpens.push({ bar: i, time: b.t, price: b.o });
+        while (poOpens.length > cfg.poVOpenKeep + 1) poOpens.shift();
+      }
+    } // end bar loop
+
+    // ── Post-loop view models (Header, Checklist, Signal Panel, Stats) ───────
+    const lastBarIdx = bars.length - 1;
+    const lastBar = lastBarIdx >= 0 ? bars[lastBarIdx] : null;
+    const lastT = lastBar ? lastBar.t : nowMs;
+    const lastClose = lastBar ? lastBar.c : NaN;
+
+    const poDispRec = (() => {
+      if (!poSrcOk || poDisp.side === 0 || poRecs.length === 0) return null;
+      const c2s = poSrcLane.cs[poDisp.i2].startBar;
+      return poRecs.find(r => r.side === poDisp.side && r.c2StartBar === c2s) || null;
+    })();
+
+    const poDispPsp = Boolean(poSrcOk && poDisp.side !== 0 && cfg.po3ShowPsp && poPspFlag(poSrcLane.cs[poDisp.i2]));
+
+    function poSeqOrder(rc) {
+      if (!rc) return null;
+      let res = null;
+      for (let i = 0; i < poTrades.length; i++) {
+        const q = poTrades[i];
+        if (q.side === rc.side && q.c2Bar === rc.c2StartBar && q.status !== -2) res = q;
+      }
+      return res;
+    }
+
+    function poActiveOrder() {
+      for (let i = poTrades.length - 1; i >= 0; i--) {
+        const q = poTrades[i];
+        if (q.status >= 0 && q.status <= 2) return q;
+      }
+      return null;
+    }
+
+    function poLastClosed() {
+      for (let i = poTrades.length - 1; i >= 0; i--) {
+        const q = poTrades[i];
+        if (q.status === 3 || q.status === 4 || q.status === -1) return q;
+      }
+      return null;
+    }
+
+    function poOrdStatusTxt(t) {
+      if (!t) return '';
+      if (t.status === 0) return 'pending';
+      if (t.status === 1) return 'open';
+      if (t.status === 2) return 'TP1 ✓ · runner at BE';
+      if (t.status === 3) return 'TP2 ✓';
+      if (t.status === 4) return 'TP1 ✓ · closed at BE';
+      if (t.status === -1) return 'SL ✗';
+      return 'cancelled';
+    }
+
+    function poOrdStats() {
+      let closedN = 0, slN = 0, beN = 0, tp2N = 0, tp1N = 0, runN = 0, openN = 0, netR = 0, grossWinR = 0, grossLossR = 0;
+      const p = cfg.poOrdPartial / 100.0;
+      for (let i = 0; i < poTrades.length; i++) {
+        const t = poTrades[i];
+        const risk = Math.abs(t.entry - t.sl);
+        const rr1 = risk > 0 ? Math.abs(t.tp1 - t.entry) / risk : 0;
+        const rr2 = risk > 0 ? Math.abs(t.tp2 - t.entry) / risk : 0;
+        if (t.status === 0 || t.status === 1 || t.status === 2) openN += 1;
+        if (t.status === 2) { runN += 1; tp1N += 1; }
+        else if (t.status === -1) { closedN += 1; slN += 1; netR -= 1.0; grossLossR += 1.0; }
+        else if (t.status === 4) { closedN += 1; beN += 1; tp1N += 1; const g = p * rr1; netR += g; grossWinR += g; }
+        else if (t.status === 3) { closedN += 1; tp2N += 1; tp1N += 1; const g = p * rr1 + (1.0 - p) * rr2; netR += g; grossWinR += g; }
+      }
+      const decided = closedN + runN;
+      const tp1Rate = decided > 0 ? Math.round((tp1N * 100) / decided) : 0;
+      const winRate = closedN > 0 ? Math.round(((beN + tp2N) * 100) / closedN) : 0;
+      const profitFactor = grossLossR > 0 ? Number((grossWinR / grossLossR).toFixed(2)) : (grossWinR > 0 ? 99 : 0);
+      return { closedN, slN, beN, tp2N, tp1N, runN, openN, netR, decided, tp1Rate, winRate, profitFactor, grossWinR, grossLossR };
+    }
+
+    function poPhaseTag(base) {
+      const nm = base === 'C1' ? 'ACC' : base === 'C3' ? 'DIST' : base === 'C4' ? 'CONT' : 'MANIP';
+      return cfg.poPhaseNames ? `${base} · ${nm}` : base;
+    }
+
+    const poLivePhase = poDisp.side !== 0 ? poDisp.phase : poPending ? 2 : 1;
+
+    function laneCountdown(tf, tRef) {
+      const bk = poBucket(tRef, tf, cfg.poTz, cfg.poAnchorH);
+      const [openT, closeT] = poHtfSpan(tRef, tf, bk, cfg.poTz, cfg.poAnchorH, chartIsIntraday);
+      if (!Number.isFinite(closeT)) return { remMs: NaN, remTxt: '', pctLeft: NaN, openT, closeT };
+      const remMs = Math.max(closeT - nowMs, 0);
+      const pctLeft = closeT > openT ? Math.max(0, Math.min(1, (closeT - nowMs) / (closeT - openT))) : NaN;
+      return { remMs, remTxt: fmtDur(remMs), pctLeft, openT, closeT };
+    }
+
+    const srcTimer = poSrcOk ? laneCountdown(poSrcLane.tf, lastT) : { remMs: NaN, remTxt: '', pctLeft: NaN };
+    let schedTxt = '';
+    if (cfg.poPhaseTimer && poSrcOk && Number.isFinite(srcTimer.remMs)) {
+      const sMs = tfSeconds(poSrcLane.tf) * 1000;
+      if (poLivePhase < 4) {
+        const parts = [];
+        for (let k = 1; k <= 4 - poLivePhase; k++) {
+          parts.push(`${poPhaseTag('C' + (poLivePhase + k))} in ${fmtDur(srcTimer.remMs + (k - 1) * sMs)}`);
+        }
+        schedTxt = parts.join('  |  ');
+      }
+    }
+
+    function poWhyNoOrder(rc) {
+      if (!rc) return 'no sequence';
+      if (!cfg.poOrdOn) return 'order entries off';
+      if (rc.maxPhase < 3) return 'waits C2 close (C3 open)';
+      if (!poSpotOk(rc)) {
+        let miss = '';
+        if (cfg.poSpotStrict === 'Calibrated') {
+          if (Number.isNaN(rc.cisdBar)) miss += ' CISD';
+          if (poConfData && !(rc.smt || rc.psp)) miss += ' SMT/PSP';
+        } else if (cfg.poSpotStrict === 'Easy' && Number.isNaN(rc.cisdBar) && !rc.smt) {
+          miss = ' CISD/SMT';
+        }
+        if (['Medium', 'Hard', 'Max'].includes(cfg.poSpotStrict)) {
+          if (Number.isNaN(rc.cisdBar)) miss += ' CISD';
+          if (!rc.smt) miss += ' SMT';
+        }
+        if ((cfg.poSpotStrict === 'Hard' || cfg.poSpotStrict === 'Max') && !rc.psp) miss += ' PSP';
+        if (cfg.poSpotStrict === 'Max' && miss === '') miss = ' Max rules';
+        if (cfg.poReqC2In && Number.isFinite(rc.c2Close) && !(rc.c2Close < rc.c1Hi && rc.c2Close > rc.c1Lo)) miss += ' C2-in-C1';
+        if (cfg.poReqC3Dir && rc.maxPhase >= 4 && Number.isFinite(rc.c3Close) && Number.isFinite(rc.c2Close) &&
+          !(rc.side === 1 ? rc.c3Close > rc.c2Close : rc.c3Close < rc.c2Close)) miss += ' C3-dir';
+        return `filter ${cfg.poSpotStrict} needs:${miss}`;
+      }
+      if (rc.cisdTried) return 'CISD order skipped (risk % / min TP1 R)';
+      return 'waiting T-Spot retrace';
+    }
+
+    function poSpotLine(rc, which) {
+      if (!rc) return { text: '–', tone: 'muted' };
+      const p4 = which === 4;
+      const started = rc.maxPhase >= which;
+      const fired = p4 ? rc.alertC4 : rc.alertC3;
+      const dead = p4 ? rc.spot4Dead : rc.spot3Dead;
+      const lft = p4 ? rc.c4LeftBar : rc.c3LeftBar;
+      const sT = p4 ? rc.sigC4T : rc.sigC3T;
+      const arrow = rc.side === 1 ? '▲ ' : '▼ ';
+      const tone = rc.side === 1 ? 'bull' : 'bear';
+      if (!started) return { text: 'not started', tone: 'muted' };
+      if (fired && Number.isFinite(sT)) return { text: `${arrow}touched ${formatTzTime(sT, 'dd/MM HH:mm', cfg.poTz)}`, tone };
+      if (dead) return { text: 'dead (closed through)', tone: 'muted' };
+      if (!poSpotOk(rc)) return { text: `filter ${cfg.poSpotStrict} not met`, tone: 'muted' };
+      const [zt, zb] = poSpotZone(rc, which);
+      const zTxt = Number.isFinite(zt) ? `${fmtPrice(zb, digits)}–${fmtPrice(zt, digits)}` : '';
+      if (cfg.poReqLeave && Number.isNaN(lft)) return { text: `wait displacement · ${zTxt}`, tone: 'accent' };
+      return { text: `wait retrace · ${zTxt}`, tone: 'accent' };
+    }
+
+    function poNowExpT(od) {
+      if (!od) return NaN;
+      if (od.status === 0) return od.expT;
+      if (od.status === 1 && Number.isFinite(od.fillTime) && (lastBarIdx - od.fillBar <= cfg.poNowBars)) {
+        const e = od.fillTime + chartMs * (cfg.poNowBars + 1);
+        return Number.isFinite(od.expT) ? Math.min(e, od.expT) : e;
+      }
+      return NaN;
+    }
+
+    function poActionInfo(rc, od) {
+      if (poPending) return { text: 'WAIT · xC2: both C1 sides swept', tone: 'accent' };
+      if (!rc) return { text: 'NO TRADE · ACC: waiting C2 sweep', tone: 'muted' };
+      const dirT = rc.side === 1 ? 'BUY' : 'SELL';
+      const tone = rc.side === 1 ? 'bull' : 'bear';
+      const nowE = poNowExpT(od);
+      const nowL = Number.isFinite(nowE) ? Math.max(nowE - nowMs, 0) : NaN;
+      if (Number.isFinite(nowE) && nowL > 0) {
+        return {
+          text: `${od.status === 0 ? `${dirT} LIMIT @ ` : `OPEN ${dirT} @ `}${fmtPrice(od.entry, digits)} · exp ${fmtDur(nowL)}`,
+          tone,
+          actionable: true
+        };
+      }
+      if (od && (od.status === 0 || od.status === 1 || od.status === 2)) {
+        const text = od.status === 0
+          ? `${dirT} LIMIT pending`
+          : od.status === 1
+          ? `OPEN ${dirT} · manage SL / TP`
+          : `${dirT} RUNNER · TP1 hit, SL at BE`;
+        return { text, tone };
+      }
+      if (od) return { text: `NO TRADE · ${poOrdStatusTxt(od)} (sequence used)`, tone: 'muted' };
+      if (rc.maxPhase < 3) return { text: `WAIT · MANIP: C2 forming (${dirT} bias)`, tone: 'muted' };
+
+      const p4 = rc.maxPhase >= 4;
+      const ph = p4 ? 'C4' : 'C3';
+      const dead = p4 ? rc.spot4Dead : rc.spot3Dead;
+      const used = p4 ? rc.alertC4 : rc.alertC3;
+      const lft = p4 ? rc.c4LeftBar : rc.c3LeftBar;
+      if (!poSpotOk(rc)) return { text: `NO TRADE · ${ph} filter ${cfg.poSpotStrict} not met`, tone: 'muted' };
+      if (dead) return { text: `NO TRADE · ${ph} T-Spot closed through`, tone: 'muted' };
+      if (used) return { text: `NO TRADE · ${ph} signal already used`, tone: 'muted' };
+      if (cfg.poReqLeave && Number.isNaN(lft)) return { text: `WAIT · ${dirT} bias · need displacement (${ph})`, tone };
+      return { text: `WAIT · ${dirT} retrace into ${ph} T-Spot`, tone };
+    }
+
+    const seqOrder = poSeqOrder(poDispRec);
+    const activeOrder = poActiveOrder();
+    const lastClosedOrder = poLastClosed();
+    const foreign = Boolean(activeOrder && !seqOrder);
+    const displayOrder = foreign ? activeOrder : seqOrder;
+    const stats = poOrdStats();
+
+    // Build Header model
+    const srcTfStr = poSrcOk ? fmtTf(poSrcLane.tf) : 'n/a';
+    const chartTfStr = fmtTf(chartTf);
+    const biasTxt = cfg.poSsmtBias === 'Auto-Filter' ? 'Auto' : cfg.poSsmtBias === 'Bullish only' ? 'Bull' : cfg.poSsmtBias === 'Bearish only' ? 'Bear' : 'Off';
+    const smtDir = poSsmtDir !== 0 ? poSsmtDir : poSmtDirLive;
+    const smtArrow = smtDir === 1 ? '↗' : smtDir === -1 ? '↘' : '–';
+    let phaseLabel = 'No Phase', phaseTone = 'muted';
+    if (!poSrcOk) phaseLabel = 'Profile TF unavailable';
+    else if (poPending) { phaseLabel = 'xC2 · both sides live'; phaseTone = 'accent'; }
+    else if (poDisp.side !== 0) {
+      phaseLabel = `${poDisp.side === 1 ? '↑ ' : '↓ '}${poDisp.twoSided && poDisp.phase === 2 ? 'xC2' : 'C' + poDisp.phase} Phase${poDisp.phase === 2 && !poDisp.closedIn ? ' (live)' : ''}`;
+      phaseTone = poDisp.side === 1 ? 'bull' : 'bear';
+    }
+
+    let tracker = '–', trackerDesc = '';
+    if (poSrcOk) {
+      if (poPending) {
+        tracker = 'ACC ✓ → MANIP ● → DIST ○ → CONT ○';
+        trackerDesc = 'xC2: both C1 extremes swept, waiting for one side to survive';
+      } else if (poDisp.side !== 0) {
+        const ph = poDisp.phase;
+        const cisdSeen = Boolean(poDispRec && !Number.isNaN(poDispRec.cisdBar));
+        const swept = poDisp.side === -1 ? 'C1 high' : 'C1 low';
+        tracker = `ACC ✓ → MANIP ${ph > 2 ? '✓' : '●'} → DIST ${ph > 3 ? '✓' : ph === 3 ? '●' : '○'} → CONT ${ph === 4 ? '●' : '○'}`;
+        if (ph === 2) trackerDesc = poDisp.closedIn ? `Manipulation: ${swept} swept, C2 is back inside C1` : `Manipulation: sweeping ${swept}, C2 still forming`;
+        else if (ph === 3) trackerDesc = 'Distribution: C3 running, watch the C3 T-Spot';
+        else trackerDesc = 'Continuation: C4 running, watch the C4 T-Spot add';
+        trackerDesc += cisdSeen ? ' · CISD ✓' : ' · CISD ··';
+      } else {
+        tracker = 'ACC ● → MANIP ○ → DIST ○ → CONT ○';
+        trackerDesc = 'Accumulation: waiting for C2 to sweep the C1 high / low';
+      }
+    }
+
+    // Build Signal Panel 12 rows
+    const actInfo = poActionInfo(poDispRec, seqOrder);
+    if (foreign && !actInfo.actionable) {
+      actInfo.text = `HOLD ${activeOrder.side === 1 ? 'BUY' : 'SELL'} ${activeOrder.kind} (${poOrdStatusTxt(activeOrder)}) · ${actInfo.text}`;
+      actInfo.tone = activeOrder.side === 1 ? 'bull' : 'bear';
+    }
+    const arrow = poDispRec ? (poDispRec.side === 1 ? '▲ ' : '▼ ') : '';
+    const dTone = poDispRec ? (poDispRec.side === 1 ? 'bull' : 'bear') : 'muted';
+    const remStr = srcTimer.remTxt ? `  ⏱ ${srcTimer.remTxt}` : '';
+
+    let cisdTxt = '–', cisdTone = 'muted';
+    if (poDispRec) {
+      if (Number.isNaN(poDispRec.cisdBar)) cisdTxt = 'waiting (after C2 sweep)';
+      else {
+        const cT = Number.isFinite(poDispRec.cisdTime) ? ` ${formatTzTime(poDispRec.cisdTime, 'dd/MM HH:mm', cfg.poTz)}` : '';
+        const broken = Number.isFinite(poDispRec.cisdBrokeT);
+        cisdTxt = `${arrow}${broken ? 'CISD ✗ broken' : 'CISD ✓'}${cT}`;
+        cisdTone = broken ? 'muted' : dTone;
+      }
+    }
+
+    const c3Line = poSpotLine(poDispRec, 3);
+    const c4Line = poSpotLine(poDispRec, 4);
+
+    let ordTxt = 'none', entTxt = '–', tpTxt = '–', stTxt = poWhyNoOrder(poDispRec), ordTone = 'muted', stTone = 'muted';
+    if (displayOrder) {
+      ordTxt = `${displayOrder.side === 1 ? '▲ BUY ' : '▼ SELL '}${displayOrder.kind}${foreign ? ' (seq lama)' : ''}`;
+      entTxt = `${fmtPrice(displayOrder.entry, digits)} / ${fmtPrice(displayOrder.sl, digits)}`;
+      tpTxt = `${fmtPrice(displayOrder.tp1, digits)} / ${fmtPrice(displayOrder.tp2, digits)}`;
+      stTxt = poOrdStatusTxt(displayOrder);
+      ordTone = displayOrder.side === 1 ? 'bull' : 'bear';
+      stTone = (displayOrder.status === 3 || displayOrder.status === 2 || displayOrder.status === 4) ? 'bull' : displayOrder.status === -1 ? 'bear' : 'accent';
+    }
+
+    let expTxt = '–', expTone = 'muted';
+    const expE = poNowExpT(seqOrder);
+    if (Number.isFinite(expE)) {
+      const expL = Math.max(expE - nowMs, 0);
+      expTxt = `${formatTzTime(expE, 'HH:mm:ss', cfg.poTz)}${expL > 0 ? `  ⏱ ${fmtDur(expL)}` : '  expired'}`;
+      expTone = expL > 0 && expL > chartMs * 2 ? 'accent' : 'bear';
+    } else if (poDispRec && !seqOrder && poDispRec.maxPhase >= 3) {
+      const setupE = poOrdValidUntil(poDispRec, poDispRec.maxPhase >= 4 ? 'C4' : 'C3', lastT);
+      expTxt = `setup until ${formatTzTime(setupE, 'HH:mm', cfg.poTz)}`;
+    }
+
+    const lcTxt = lastClosedOrder
+      ? `${lastClosedOrder.side === 1 ? '▲ ' : '▼ '}${lastClosedOrder.kind} ${poOrdStatusTxt(lastClosedOrder)} · ${formatTzTime(lastClosedOrder.sigTime, 'dd/MM HH:mm', cfg.poTz)}`
+      : '–';
+
+    const statTxt = stats.decided > 0
+      ? `${stats.closedN} closed · SL ${stats.slN} BE ${stats.beN} TP2 ${stats.tp2N} · TP1 ${stats.tp1Rate}% · ${stats.netR.toFixed(2)}R`
+      : '–';
+
+    // Checklist rows
+    const c2Ok = poDisp.side !== 0 && (poDisp.phase >= 3 || poDisp.closedIn);
+    const cisdOk = Boolean(poDispRec && !Number.isNaN(poDispRec.cisdBar));
+    const smtOk4 = poSmtLanes[3] && poSmtLanes[3].active;
+    const smtOk6 = poSmtLanes[5] && poSmtLanes[5].active;
+    const checklist = [
+      { label: 'Bias', value: `${biasTxt} Bias`, tone: 'accent' },
+      { label: 'Model', value: `${srcTfStr} → ${chartTfStr}`, tone: 'muted' },
+      { label: 'Requirements', value: `${srcTfStr} C2 ${c2Ok ? '✓' : '··'} + LTF CISD ${cisdOk ? '✓' : '··'}`, tone: c2Ok && cisdOk ? 'bull' : 'muted' },
+      { label: 'SMT', value: !cfg.po3ShowSmt ? 'off' : (poSmtDirLive === 0 || poSmtLaneLive === 0) ? 'none live' : `${poSmtDirLive === 1 ? 'Bullish ' : 'Bearish '}${fmtTf(poSmtLanes[poSmtLaneLive - 1].tf)}`, tone: poSmtDirLive === 1 ? 'bull' : poSmtDirLive === -1 ? 'bear' : 'muted' },
+      { label: 'SSMT', value: !cfg.poSsmtOn ? 'off' : !(smtOk4 || smtOk6) ? 'needs 90m / 6H' : poSsmtDir === 1 ? 'Bullish' : poSsmtDir === -1 ? 'Bearish' : 'none live', tone: poSsmtDir === 1 ? 'bull' : poSsmtDir === -1 ? 'bear' : 'muted' },
+      { label: 'PSP', value: poDispPsp ? 'C2 is PSP' : '–', tone: poDispPsp ? 'accent' : 'muted' },
+      { label: 'Sequence', value: phaseLabel, tone: phaseTone }
+    ];
+
+    // Enrich recs with computed T-Spot zones & visibility for chart rendering
+    const visibleRecs = [];
+    for (let ri = poRecs.length - 1; ri >= 0 && visibleRecs.length < 4; ri--) {
+      const rc = poRecs[ri];
+      const show = poRecVisible(rc) && (rc.maxPhase >= 3 || rc.alive) && (lastBarIdx - rc.c2StartBar < 4000) && (!cfg.poChartLiveOnly || rc.alive);
+      if (show) {
+        const spotPass = poSpotOk(rc);
+        const [top3, bot3] = poSpotZone(rc, 3);
+        const [top4, bot4] = poSpotZone(rc, 4);
+        visibleRecs.push({
+          ...rc,
+          spotPass,
+          zone3: Number.isFinite(top3) ? { top: top3, bot: bot3 } : null,
+          zone4: Number.isFinite(top4) ? { top: top4, bot: bot4 } : null,
+          stdvLevels: !Number.isNaN(rc.cisdBar) && Number.isFinite(rc.c2Wick)
+            ? poParseLevels(cfg.poStdvLevels).map(d => ({ d, price: rc.cisdLevel + d * (rc.c2Wick - rc.cisdLevel) }))
+            : []
+        });
+      }
+    }
+
+    // Build HTF lanes render metadata (including countdowns & PSP flags)
+    const lanesOut = poLanes.map((ln, idx) => {
+      const timer = ln.active ? laneCountdown(ln.tf, lastT) : { remMs: NaN, remTxt: '', pctLeft: NaN };
+      const sh = Math.min(ln.count, ln.cs.length);
+      const candles = ln.cs.slice(ln.cs.length - sh).map((cd, j, arr) => {
+        const absIdx = ln.cs.length - sh + j;
+        let isPsp = false;
+        if (cfg.po3ShowPsp && cfg.poPspOn && absIdx >= 1) {
+          const pv = ln.cs[absIdx - 1];
+          if ((cd.h > pv.h || cd.l < pv.l) && poPspFlag(cd)) isPsp = true;
+        }
+        return { ...cd, isPsp, isLiveCandle: j === arr.length - 1 };
+      });
+      return {
+        laneNo: idx + 1,
+        tf: ln.tf,
+        tfLabel: fmtTf(ln.tf),
+        count: ln.count,
+        active: ln.active,
+        isSrc: (idx + 1) === poSrcNo && poSrcOk,
+        timer,
+        candles
+      };
+    });
+
+    const peerStatus = activePeers.map((p, idx) => {
+      const bArr = p.bars || [];
+      const lastP = bArr.length ? bArr[bArr.length - 1] : null;
+      const smtHit = poSmtMarks.find(m => m.who && m.who.includes(poALogos[idx]));
+      const pspHit = poDispRec && poSrcOk && poDisp.i2 != null && poSrcLane.cs[poDisp.i2]
+        ? (() => {
+            const c2 = poSrcLane.cs[poDisp.i2];
+            if (!c2.ok[idx]) return false;
+            const dChart = poDir(c2.o, c2.c);
+            const dPeer = poDir(c2.ao[idx], c2.ac[idx]) * (poAInv[idx] ? -1 : 1);
+            return dChart !== 0 && dPeer !== 0 && dChart !== dPeer;
+          })()
+        : false;
+      return {
+        name: poANames[idx],
+        logo: poALogos[idx],
+        available: poAOn[idx],
+        lastPrice: lastP ? lastP.c : null,
+        smtDiverged: Boolean(smtHit),
+        pspDiverged: pspHit
+      };
+    });
+
+    return {
+      cfg,
+      bars,
+      lastPrice: lastClose,
+      lastTime: lastT,
+      chartTf,
+      chartTfLabel: chartTfStr,
+      poSrcNo,
+      poSrcOk,
+      srcTfLabel: srcTfStr,
+      poConfData,
+      poLanes: lanesOut,
+      poSmtLanes,
+      poSmtMarks,
+      poCisds,
+      poEFvgs,
+      poLiqs,
+      poOpens,
+      poRecs,
+      visibleRecs,
+      poDisp,
+      poDispRec,
+      poPending,
+      poDispPsp,
+      poLivePhase,
+      poTrades,
+      seqOrder,
+      activeOrder,
+      displayOrder,
+      lastClosedOrder,
+      foreign,
+      stats,
+      signalMarkers,
+      alertLog,
+      peerStatus,
+      levels: {
+        pdh: poPdh, pdhT: poPdhT,
+        pdl: poPdl, pdlT: poPdlT,
+        pdEq: (Number.isFinite(poPdh) && Number.isFinite(poPdl)) ? (poPdh + poPdl) / 2.0 : NaN,
+        dayOpen: poDayOpen, dayOpenT: poDayOpenT,
+        wkOpen: poWkOpen, wkOpenT: poWkOpenT,
+        srcOpenBar: poSrcOpenBar, srcOpenTime: poSrcOpenTime, srcOpenPrice: poSrcOpenPrice,
+        customOpens: poCoSess.map((s, k) => ({
+          label: `${s.slice(0, 2)}:${s.slice(2, 4)}`,
+          enabled: poCoOn[k],
+          price: poCoP[k],
+          time: poCoT[k]
+        })).filter(x => x.enabled && Number.isFinite(x.price))
+      },
+      header: {
+        biasTxt,
+        chartTfStr,
+        srcTfStr,
+        smtDir,
+        smtArrow,
+        phaseLabel,
+        phaseTone,
+        remTxt: srcTimer.remTxt,
+        tracker,
+        trackerDesc,
+        schedTxt
+      },
+      checklist,
+      signalPanel: {
+        action: actInfo,
+        phase: { text: `${poPending ? 'xC2 · MANIP' : poDispRec ? arrow + poPhaseTag('C' + poLivePhase) : 'C1 · ACC'}${remStr}`, tone: poDispRec ? dTone : 'muted' },
+        cisd: { text: cisdTxt, tone: cisdTone },
+        c3Spot: c3Line,
+        c4Spot: c4Line,
+        order: { text: ordTxt, tone: ordTone },
+        entrySl: { text: entTxt, tone: ordTone },
+        tp1Tp2: { text: tpTxt, tone: ordTone },
+        status: { text: stTxt, tone: stTone },
+        expires: { text: expTxt, tone: expTone },
+        lastClosed: { text: lcTxt, tone: 'muted' },
+        stats: { text: statTxt, tone: stats.netR > 0 ? 'bull' : stats.netR < 0 ? 'bear' : 'muted' }
+      },
+      helpers: {
+        fmtPrice: v => fmtPrice(v, digits),
+        fmtDur,
+        formatTzTime: (t, pat) => formatTzTime(t, pat || 'HH:mm', cfg.poTz),
+        poOrdStatusTxt,
+        poPhaseTag
+      }
+    };
+  }
+
+  return {
+    DEFAULT_SETTINGS,
+    tfSeconds,
+    fmtTf,
+    tfLogo,
+    fmtDur,
+    fmtPrice,
+    formatTzTime,
+    poBucket,
+    poHtfSpan,
+    computeAtr14,
+    analyze
+  };
+}));
