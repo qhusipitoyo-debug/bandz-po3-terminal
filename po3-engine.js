@@ -302,6 +302,14 @@
     return Math.floor((lm - anchorH * 3600000) / (sec * 1000));
   }
 
+  function utcBucket(tMs, sec) {
+    const ms = sec * 1000;
+    if (!Number.isFinite(ms) || ms <= 0) return NaN;
+    // Align 1W buckets to Monday 00:00 UTC (1970-01-01 was Thursday -> +3 days)
+    const offset = sec === 604800 ? 3 * 86400000 : 0;
+    return Math.floor((tMs + offset) / ms);
+  }
+
   function poHtfSpan(tMs, tf, bk, tz, anchorH, chartIsIntraday) {
     const sec = tfSeconds(tf);
     if (!Number.isFinite(sec) || sec <= 0) return [NaN, NaN];
@@ -311,9 +319,10 @@
       const c = Math.round(anchorH * 3600000 + (bk + 1) * sec * 1000) - off;
       return [o, c];
     }
-    // 1D / 1W UTC day/week boundary fallback
+    // 1D / 1W UTC boundary fallback (Monday-aligned for 1W)
     const ms = sec * 1000;
-    const o = Math.floor(tMs / ms) * ms;
+    const offset = sec === 604800 ? 3 * 86400000 : 0;
+    const o = Math.floor((tMs + offset) / ms) * ms - offset;
     return [o, o + ms];
   }
 
@@ -326,7 +335,8 @@
       const bk = Math.floor((lm - anchorH * 3600000) / (sec * 1000));
       return Math.round(anchorH * 3600000 + (bk + 1) * sec * 1000) - off;
     }
-    return tMs + sec * 1000;
+    const [, c] = poHtfSpan(tMs, tf, NaN, tz, anchorH, chartIsIntraday);
+    return Number.isFinite(c) ? c : (tMs + sec * 1000);
   }
 
   function poDir(o, c) {
@@ -1211,21 +1221,26 @@
     for (let i = 0; i < bars.length; i++) {
       const b = bars[i];
       const isLast = i === bars.length - 1;
-      const isConfirmed = !isLast || Boolean(params.lastBarConfirmed);
+      // Treat the final bar as confirmed once its close timestamp has passed or exchange WS flagged closed
+      const barCloseT = Number.isFinite(b.tc) ? b.tc : (b.t + chartMs - 1);
+      const isConfirmed = !isLast || Boolean(params.lastBarConfirmed) || Boolean(b.closed) || nowMs > barCloseT;
       const peerData = getPeerOhlc(b.t);
 
       // Lane buckets
-      const bk1 = poLaneOk1 ? poBucket(b.t, poTf1, cfg.poTz, cfg.poAnchorH) : NaN;
-      const bk2 = poLaneOk2 ? poBucket(b.t, poTf2, cfg.poTz, cfg.poAnchorH) : NaN;
-      const bk3 = poLaneOk3 ? poBucket(b.t, poTf3, cfg.poTz, cfg.poAnchorH) : NaN;
+      const sec1 = tfSeconds(poTf1);
+      const sec2 = tfSeconds(poTf2);
+      const sec3 = tfSeconds(poTf3);
+      const bk1 = !poLaneOk1 ? NaN : (chartIsIntraday && sec1 < 86400) ? poBucket(b.t, poTf1, cfg.poTz, cfg.poAnchorH) : utcBucket(b.t, sec1);
+      const bk2 = !poLaneOk2 ? NaN : (chartIsIntraday && sec2 < 86400) ? poBucket(b.t, poTf2, cfg.poTz, cfg.poAnchorH) : utcBucket(b.t, sec2);
+      const bk3 = !poLaneOk3 ? NaN : (chartIsIntraday && sec3 < 86400) ? poBucket(b.t, poTf3, cfg.poTz, cfg.poAnchorH) : utcBucket(b.t, sec3);
 
-      const poNew1 = poLaneOk1 && (chartIsIntraday && tfSeconds(poTf1) < 86400 ? (Number.isNaN(prevBk1) || bk1 !== prevBk1) : (Math.floor(b.t / (tfSeconds(poTf1) * 1000)) !== prevBk1));
-      const poNew2 = poLaneOk2 && (chartIsIntraday && tfSeconds(poTf2) < 86400 ? (Number.isNaN(prevBk2) || bk2 !== prevBk2) : (Math.floor(b.t / (tfSeconds(poTf2) * 1000)) !== prevBk2));
-      const poNew3 = poLaneOk3 && (chartIsIntraday && tfSeconds(poTf3) < 86400 ? (Number.isNaN(prevBk3) || bk3 !== prevBk3) : (Math.floor(b.t / (tfSeconds(poTf3) * 1000)) !== prevBk3));
+      const poNew1 = poLaneOk1 && (Number.isNaN(prevBk1) || bk1 !== prevBk1);
+      const poNew2 = poLaneOk2 && (Number.isNaN(prevBk2) || bk2 !== prevBk2);
+      const poNew3 = poLaneOk3 && (Number.isNaN(prevBk3) || bk3 !== prevBk3);
 
-      prevBk1 = chartIsIntraday && tfSeconds(poTf1) < 86400 ? bk1 : Math.floor(b.t / ((tfSeconds(poTf1) || 1) * 1000));
-      prevBk2 = chartIsIntraday && tfSeconds(poTf2) < 86400 ? bk2 : Math.floor(b.t / ((tfSeconds(poTf2) || 1) * 1000));
-      prevBk3 = chartIsIntraday && tfSeconds(poTf3) < 86400 ? bk3 : Math.floor(b.t / ((tfSeconds(poTf3) || 1) * 1000));
+      prevBk1 = bk1;
+      prevBk2 = bk2;
+      prevBk3 = bk3;
 
       ingestCandle(poLanes[0], poNew1, i, b, peerData);
       ingestCandle(poLanes[1], poNew2, i, b, peerData);

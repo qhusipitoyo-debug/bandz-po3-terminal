@@ -70,18 +70,26 @@ def _interval_ms(interval: str) -> int:
 
 def fetch_binance_klines(symbol: str, interval: str = "5m", limit: int = 720):
     iv = "1h" if interval == "60" else interval
-    lim = max(50, min(int(limit), 1000))
+    lim = max(50, min(int(limit), 3000))
+    ttl = 60.0 if lim > 1000 else _CACHE_TTL_CANDLES
     cache_key = f"bn:{symbol}:{iv}:{lim}"
     now = time.time()
     cached = _CACHE.get(cache_key)
-    if cached and (now - cached[0]) < _CACHE_TTL_CANDLES:
+    if cached and (now - cached[0]) < ttl:
         return cached[1]
 
-    url = f"{BINANCE_VISION_REST}/klines?symbol={urllib.parse.quote(symbol)}&interval={urllib.parse.quote(iv)}&limit={lim}"
-    raw = _http_get_json(url, timeout=6.0)
     bars = []
-    for row in raw:
-        bars.append({
+    remaining = lim
+    end_time = None
+    while remaining > 0:
+        batch = min(remaining, 1000)
+        url = f"{BINANCE_VISION_REST}/klines?symbol={urllib.parse.quote(symbol)}&interval={urllib.parse.quote(iv)}&limit={batch}"
+        if end_time is not None:
+            url += f"&endTime={int(end_time)}"
+        raw = _http_get_json(url, timeout=6.0)
+        if not raw:
+            break
+        chunk = [{
             "t": int(row[0]),
             "tc": int(row[6]),
             "o": float(row[1]),
@@ -89,7 +97,14 @@ def fetch_binance_klines(symbol: str, interval: str = "5m", limit: int = 720):
             "l": float(row[3]),
             "c": float(row[4]),
             "v": float(row[5]),
-        })
+        } for row in raw]
+        bars = chunk + bars
+        if len(raw) < batch:
+            break
+        end_time = chunk[0]["t"] - 1
+        remaining -= len(chunk)
+
+    bars = bars[-lim:]
     _CACHE[cache_key] = (now, bars)
     return bars
 
@@ -137,12 +152,17 @@ def fetch_yahoo_klines(yahoo_sym: str, interval: str = "5m", limit: int = 720):
         "1h": "1mo",
         "1d": "2y",
     }
+    lim = max(50, min(int(limit), 5000))
+    if lim > 1000:
+        rng_map["1m"] = "5d"
+        rng_map["5m"] = "1mo"
+        rng_map["1h"] = "3mo"
     rng = rng_map.get(y_iv, "1mo")
-    lim = max(50, min(int(limit), 1200))
+    ttl = 60.0 if lim > 1000 else _CACHE_TTL_CANDLES
     cache_key = f"yh:{yahoo_sym}:{interval}:{lim}"
     now = time.time()
     cached = _CACHE.get(cache_key)
-    if cached and (now - cached[0]) < _CACHE_TTL_CANDLES:
+    if cached and (now - cached[0]) < ttl:
         return cached[1]
 
     url = (
@@ -323,11 +343,12 @@ def build_synthetic_cross(xau_bars, fx_bars):
 
 def fetch_po3_bundle(symbol: str, interval: str = "5m", limit: int = 720):
     sym = symbol.upper()
-    lim = max(100, min(int(limit), 1000))
+    lim = max(100, min(int(limit), 3000))
+    ttl = 60.0 if lim > 1000 else _CACHE_TTL_CANDLES
     bkey = f"bundle:{sym}:{interval}:{lim}"
     now = time.time()
     cached = _CACHE.get(bkey)
-    if cached and (now - cached[0]) < _CACHE_TTL_CANDLES:
+    if cached and (now - cached[0]) < ttl:
         return cached[1]
 
     if sym == "XAUUSD":
@@ -337,39 +358,79 @@ def fetch_po3_bundle(symbol: str, interval: str = "5m", limit: int = 720):
             except Exception:
                 return default if default is not None else []
 
-        with ThreadPoolExecutor(max_workers=5) as ex:
+        with ThreadPoolExecutor(max_workers=6) as ex:
             f_gc = ex.submit(fetch_yahoo_klines, "GC=F", interval, lim)
             f_si = ex.submit(fetch_yahoo_klines, "SI=F", interval, lim)
             f_eu = ex.submit(fetch_yahoo_klines, "EURUSD=X", interval, lim)
             f_gb = ex.submit(fetch_yahoo_klines, "GBPUSD=X", interval, lim)
+            f_paxg = ex.submit(fetch_binance_klines, "PAXGUSDT", interval, min(lim, 60))
             f_sp = ex.submit(fetch_gold_spot_quote)
             gc_bars = safe_res(f_gc, [])
             si_bars = safe_res(f_si, [])
             eu_bars = safe_res(f_eu, [])
             gb_bars = safe_res(f_gb, [])
+            paxg_tail = safe_res(f_paxg, [])
             spot = safe_res(f_sp, {})
 
         source_name = "Gold-API Spot + Yahoo COMEX (GC=F)"
+        iv_ms = _interval_ms(interval)
+        now_ms = int(time.time() * 1000)
+        now_bucket = (now_ms // iv_ms) * iv_ms
+
         if not gc_bars:
             # Fallback to Binance Vision PAXGUSDT scaled to Gold-API Spot if Yahoo is temporarily rate-limited
             gc_bars = fetch_binance_klines("PAXGUSDT", interval, lim)
             source_name = "Gold-API Spot + Binance PAXG Fallback"
 
+        # Strip degenerate unformed final Yahoo quote tick (flat O=H=L=C with 0 volume) when delayed > 1 bar
+        if len(gc_bars) > 10 and gc_bars[-1]["t"] < now_bucket:
+            lb = gc_bars[-1]
+            if lb.get("v", 0) == 0 and lb["o"] == lb["h"] == lb["l"] == lb["c"]:
+                gc_bars = gc_bars[:-1]
+
         basis = 0.0
         if "XAU" in spot and gc_bars:
             spot_px = spot["XAU"]["price"]
-            last_gc = gc_bars[-1]["c"]
-            basis = round(spot_px - last_gc, 2)
-            # Align GC=F futures candles to Spot XAU/USD when basis is reasonable (< 5%)
-            if abs(basis) < last_gc * 0.05:
+            last_gc_t = gc_bars[-1]["t"]
+            # Prefer matching timestamp against PAXG so COMEX-to-Spot basis is time-aligned
+            paxg_map = {b["t"]: b for b in paxg_tail}
+            if paxg_tail and paxg_tail[-1]["c"] > 0 and last_gc_t in paxg_map:
+                spot_per_paxg = spot_px / paxg_tail[-1]["c"]
+                est_spot_at_gc = paxg_map[last_gc_t]["c"] * spot_per_paxg
+                basis = round(est_spot_at_gc - gc_bars[-1]["c"], 2)
+            else:
+                basis = round(spot_px - gc_bars[-1]["c"], 2)
+
+            if abs(basis) < gc_bars[-1]["c"] * 0.05:
                 for b in gc_bars:
                     b["o"] = round(b["o"] + basis, 2)
                     b["h"] = round(b["h"] + basis, 2)
                     b["l"] = round(b["l"] + basis, 2)
                     b["c"] = round(b["c"] + basis, 2)
-                gc_bars[-1]["c"] = round(spot_px, 2)
-                gc_bars[-1]["h"] = max(gc_bars[-1]["h"], gc_bars[-1]["c"])
-                gc_bars[-1]["l"] = min(gc_bars[-1]["l"], gc_bars[-1]["c"])
+
+                # Seamlessly bridge up to 6 delayed trailing bars using scaled PAXG OHLC + live Spot close
+                gap_bars = (now_bucket - gc_bars[-1]["t"]) // iv_ms
+                if 1 <= gap_bars <= 6 and paxg_tail and paxg_tail[-1]["c"] > 0:
+                    scale = spot_px / paxg_tail[-1]["c"]
+                    if 0.95 < scale < 1.05:
+                        tail_add = [b for b in paxg_tail if gc_bars[-1]["t"] < b["t"] <= now_bucket]
+                        for tb in tail_add:
+                            gc_bars.append({
+                                "t": tb["t"],
+                                "tc": tb["tc"],
+                                "o": round(tb["o"] * scale, 2),
+                                "h": round(tb["h"] * scale, 2),
+                                "l": round(tb["l"] * scale, 2),
+                                "c": round(tb["c"] * scale, 2),
+                                "v": tb.get("v", 0.0),
+                            })
+                        gc_bars = gc_bars[-lim:]
+
+                # Only stamp live spot price onto the active forming candle
+                if gc_bars[-1]["t"] == now_bucket:
+                    gc_bars[-1]["c"] = round(spot_px, 2)
+                    gc_bars[-1]["h"] = max(gc_bars[-1]["h"], gc_bars[-1]["c"])
+                    gc_bars[-1]["l"] = min(gc_bars[-1]["l"], gc_bars[-1]["c"])
 
         xaueur_bars = build_synthetic_cross(gc_bars, eu_bars)
         xaugbp_bars = build_synthetic_cross(gc_bars, gb_bars)

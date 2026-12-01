@@ -306,14 +306,39 @@
       const last = bnd.bars[bnd.bars.length - 1];
       const tfMs = (TF_TO_SEC[this.activeTf] || 300) * 1000;
       const nowBucket = Math.floor(Date.now() / tfMs) * tfMs;
-      if (sym === 'XAUUSD' && nowBucket > last.t && (nowBucket - last.t) <= tfMs * 6) {
-        // Fill intermediate delayed slots up to current live bucket using live Gold-API price
-        let curT = last.t + tfMs;
-        while (curT <= nowBucket) {
-          const prevC = bnd.bars[bnd.bars.length - 1].c;
+
+      let adj = px;
+      if (sym === 'XAUUSD') {
+        if (!Number.isFinite(bnd.quoteBasis)) {
+          const d = last.c - px;
+          bnd.quoteBasis = Math.abs(d) / Math.max(last.c, 1) < 0.03 ? d : 0;
+        }
+        adj = px + bnd.quoteBasis;
+      }
+      px = adj;
+
+      if (nowBucket > last.t) {
+        if (sym === 'XAUUSD' && (nowBucket - last.t) <= tfMs * 6) {
+          // Open ONE live candle at current bucket rather than synthesizing fake flat intermediate bars
+          const prevC = last.c;
           bnd.bars.push({
-            t: curT,
-            tc: curT + tfMs - 1,
+            t: nowBucket,
+            tc: nowBucket + tfMs - 1,
+            o: prevC,
+            h: Math.max(prevC, px),
+            l: Math.min(prevC, px),
+            c: px,
+            v: 0,
+            synthetic: true
+          });
+          if (bnd.bars.length > 900) bnd.bars.shift();
+          return true;
+        }
+        if (sym !== 'XAUUSD' && !this.binanceConnected && nowBucket === last.t + tfMs) {
+          const prevC = last.c;
+          bnd.bars.push({
+            t: nowBucket,
+            tc: nowBucket + tfMs - 1,
             o: prevC,
             h: Math.max(prevC, px),
             l: Math.min(prevC, px),
@@ -321,11 +346,13 @@
             v: 0
           });
           if (bnd.bars.length > 900) bnd.bars.shift();
-          curT += tfMs;
+          return true;
         }
-        return true;
+        // Never mutate an already-closed historical candle
+        return null;
       }
-      if (Math.abs(px - last.c) / Math.max(last.c, 1) < 0.05) {
+
+      if (nowBucket === last.t && Math.abs(px - last.c) / Math.max(last.c, 1) < 0.05) {
         last.c = px;
         if (px > last.h) last.h = px;
         if (px < last.l) last.l = px;
@@ -334,21 +361,140 @@
       return null;
     }
 
+    _buildXauEurCross(xauBars, eurBars) {
+      if (!Array.isArray(xauBars) || !Array.isArray(eurBars) || !eurBars.length) return [];
+      const eurMap = new Map();
+      for (let i = 0; i < eurBars.length; i++) eurMap.set(eurBars[i].t, eurBars[i]);
+      let lastEur = eurBars[0];
+      const out = [];
+      for (let i = 0; i < xauBars.length; i++) {
+        const g = xauBars[i];
+        const fx = eurMap.get(g.t) || lastEur;
+        lastEur = fx;
+        if (!fx || fx.c <= 0 || fx.o <= 0) continue;
+        const midFx = (fx.o + fx.c) / 2.0;
+        const o = g.o / fx.o;
+        const c = g.c / fx.c;
+        const h = Math.max(o, c, g.h / midFx);
+        const l = Math.min(o, c, g.l / midFx);
+        out.push({
+          t: g.t,
+          tc: g.tc,
+          o: Math.round(o * 10000) / 10000,
+          h: Math.round(h * 10000) / 10000,
+          l: Math.round(l * 10000) / 10000,
+          c: Math.round(c * 10000) / 10000,
+          v: g.v || 0
+        });
+      }
+      return out;
+    }
+
+    async _buildXauStaticBundle(tf, limit, sourceLabel) {
+      const [paxgBars, xautBars, eurBars, xauSpotRes] = await Promise.all([
+        this.fetchBinanceCandlesDirect('PAXGUSDT', tf, limit),
+        this.fetchBinanceCandlesDirect('XAUTUSDT', tf, limit).catch(() => []),
+        this.fetchBinanceCandlesDirect('EURUSDT', tf, limit).catch(() => []),
+        fetch(`${GOLD_API}/XAU`, { cache: 'no-store' }).then(r => r.json()).catch(() => null)
+      ]);
+      let ratio = 1;
+      if (xauSpotRes && Number.isFinite(Number(xauSpotRes.price)) && paxgBars.length) {
+        const candRatio = Number(xauSpotRes.price) / paxgBars[paxgBars.length - 1].c;
+        if (candRatio > 0.95 && candRatio < 1.05) ratio = candRatio;
+      }
+      const scaleBars = arr => arr.map(b => ({
+        ...b,
+        o: Math.round(b.o * ratio * 100) / 100,
+        h: Math.round(b.h * ratio * 100) / 100,
+        l: Math.round(b.l * ratio * 100) / 100,
+        c: Math.round(b.c * ratio * 100) / 100
+      }));
+      const xauBars = scaleBars(paxgBars);
+      const xautScaled = scaleBars(xautBars);
+      const xaueurBars = this._buildXauEurCross(xauBars, eurBars);
+      return {
+        ok: true,
+        symbol: 'XAUUSD',
+        interval: tf,
+        source: sourceLabel,
+        staticRatio: ratio,
+        lastEurBars: eurBars,
+        bars: xauBars,
+        peers: [
+          { name: 'XAUT', logo: 'xaut', invert: false, bars: xautScaled },
+          { name: 'XAUEUR', logo: 'xaueur', invert: false, bars: xaueurBars }
+        ]
+      };
+    }
+
     async fetchBinanceCandlesDirect(symbol, tf, limit = 720) {
       const iv = TF_TO_BINANCE[tf] || '5m';
-      const url = `${BINANCE_REST}/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(iv)}&limit=${limit}`;
-      const r = await fetch(url, { cache: 'no-store' });
-      if (!r.ok) throw new Error(`Binance HTTP ${r.status}`);
-      const rows = await r.json();
-      return rows.map(row => ({
-        t: Number(row[0]),
-        tc: Number(row[6]),
-        o: parseFloat(row[1]),
-        h: parseFloat(row[2]),
-        l: parseFloat(row[3]),
-        c: parseFloat(row[4]),
-        v: parseFloat(row[5])
-      }));
+      const target = Math.max(50, Math.min(Number(limit) || 720, 3000));
+      let bars = [];
+      let remaining = target;
+      let endTime = null;
+
+      while (remaining > 0) {
+        const batch = Math.min(remaining, 1000);
+        let url = `${BINANCE_REST}/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(iv)}&limit=${batch}`;
+        if (endTime !== null) url += `&endTime=${endTime}`;
+        const r = await fetch(url, { cache: 'no-store' });
+        if (!r.ok) throw new Error(`Binance HTTP ${r.status}`);
+        const rows = await r.json();
+        if (!Array.isArray(rows) || rows.length === 0) break;
+        const chunk = rows.map(row => ({
+          t: Number(row[0]),
+          tc: Number(row[6]),
+          o: parseFloat(row[1]),
+          h: parseFloat(row[2]),
+          l: parseFloat(row[3]),
+          c: parseFloat(row[4]),
+          v: parseFloat(row[5])
+        }));
+        bars = chunk.concat(bars);
+        if (rows.length < batch) break;
+        endTime = chunk[0].t - 1;
+        remaining -= chunk.length;
+      }
+      return bars.slice(-target);
+    }
+
+    async loadDeepBundle(symbol, tf, limit = 2500) {
+      const hasProxy = await this.detectBackendProxy();
+      if (hasProxy) {
+        try {
+          const r = await fetch(`/api/bundle?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(tf)}&limit=${limit}`, { cache: 'no-store' });
+          if (r.ok) {
+            const j = await r.json();
+            if (j && j.ok && Array.isArray(j.bars) && j.bars.length > 0) return j;
+          }
+        } catch (_) {}
+      }
+
+      const spec = MARKETS[symbol] || MARKETS.BTCUSDT;
+      if (spec.binanceSymbol) {
+        const peerList = spec.peers || [];
+        const [mainBars, ...peerResults] = await Promise.all([
+          this.fetchBinanceCandlesDirect(spec.binanceSymbol, tf, limit),
+          ...peerList.map(ps => this.fetchBinanceCandlesDirect(ps, tf, limit).catch(() => []))
+        ]);
+        return {
+          ok: true,
+          symbol,
+          interval: tf,
+          source: 'Binance Vision Deep History',
+          bars: mainBars,
+          peers: peerList.map((ps, idx) => ({
+            name: ps,
+            logo: ps.replace('USDT', '').toLowerCase(),
+            invert: false,
+            bars: peerResults[idx] || []
+          }))
+        };
+      }
+
+      // Static XAUUSD deep fallback from PAXGUSDT + XAUTUSDT + XAUEUR
+      return await this._buildXauStaticBundle(tf, limit, 'PAXG + XAUT + XAUEUR Proxy Deep History');
     }
 
     async loadBundle(symbol, tf, silent = false) {
@@ -406,36 +552,9 @@
         return bundle;
       }
 
-      // Static fallback for XAUUSD when no backend proxy: synthesize from PAXGUSDT * Gold Spot ratio
+      // Static fallback for XAUUSD when no backend proxy: synthesize from PAXGUSDT * Gold Spot ratio + real Gold peers (XAUT, XAUEUR)
       try {
-        const [paxgBars, btcBars, ethBars, xauSpotRes] = await Promise.all([
-          this.fetchBinanceCandlesDirect('PAXGUSDT', tf, 720),
-          this.fetchBinanceCandlesDirect('BTCUSDT', tf, 720).catch(() => []),
-          this.fetchBinanceCandlesDirect('ETHUSDT', tf, 720).catch(() => []),
-          fetch(`${GOLD_API}/XAU`, { cache: 'no-store' }).then(r => r.json()).catch(() => null)
-        ]);
-        let ratio = 1;
-        if (xauSpotRes && Number.isFinite(Number(xauSpotRes.price)) && paxgBars.length) {
-          ratio = Number(xauSpotRes.price) / paxgBars[paxgBars.length - 1].c;
-        }
-        const xauBars = paxgBars.map(b => ({
-          ...b,
-          o: Math.round(b.o * ratio * 100) / 100,
-          h: Math.round(b.h * ratio * 100) / 100,
-          l: Math.round(b.l * ratio * 100) / 100,
-          c: Math.round(b.c * ratio * 100) / 100
-        }));
-        const bundle = {
-          ok: true,
-          symbol: 'XAUUSD',
-          interval: tf,
-          source: 'Gold-API Spot + PAXG Proxy (Static Mode)',
-          bars: xauBars,
-          peers: [
-            { name: 'BTC', logo: 'btc', invert: false, bars: btcBars },
-            { name: 'ETH', logo: 'eth', invert: false, bars: ethBars }
-          ]
-        };
+        const bundle = await this._buildXauStaticBundle(tf, 720, 'Gold-API Spot + PAXG / XAUT / XAUEUR (Static Mode)');
         this.bundles[key] = bundle;
         this.onBundle('XAUUSD', tf, bundle, silent);
         return bundle;
@@ -456,10 +575,11 @@
       }
 
       const iv = TF_TO_BINANCE[this.activeTf] || '5m';
-      const syms = ['btcusdt', 'ethusdt', 'solusdt', 'xrpusdt', 'paxgusdt'];
+      const tickerSyms = ['btcusdt', 'ethusdt', 'solusdt', 'xrpusdt', 'paxgusdt'];
+      const klineSyms = ['btcusdt', 'ethusdt', 'solusdt', 'xrpusdt', 'paxgusdt', 'xautusdt', 'eurusdt'];
       const streams = [
-        ...syms.map(s => `${s}@ticker`),
-        ...syms.map(s => `${s}@kline_${iv}`)
+        ...tickerSyms.map(s => `${s}@ticker`),
+        ...klineSyms.map(s => `${s}@kline_${iv}`)
       ].join('/');
 
       try {
@@ -495,7 +615,8 @@
                 h: parseFloat(k.h),
                 l: parseFloat(k.l),
                 c: parseFloat(k.c),
-                v: parseFloat(k.v)
+                v: parseFloat(k.v),
+                closed: Boolean(k.x)
               };
               this._ingestWsKline(sym, bar, Boolean(k.x));
             }
@@ -521,15 +642,15 @@
       const bnd = this.bundles[key];
       if (!bnd) return;
 
-      const updateArr = (arr) => {
+      const updateArr = (arr, item) => {
         if (!Array.isArray(arr) || arr.length === 0) return false;
         const last = arr[arr.length - 1];
-        if (bar.t === last.t) {
-          arr[arr.length - 1] = bar;
+        if (item.t === last.t) {
+          arr[arr.length - 1] = item;
           return false;
         }
-        if (bar.t > last.t) {
-          arr.push(bar);
+        if (item.t > last.t) {
+          arr.push(item);
           if (arr.length > 900) arr.shift();
           return true;
         }
@@ -537,11 +658,48 @@
       };
 
       if (sym === this.activeSymbol) {
-        const added = updateArr(bnd.bars);
+        const added = updateArr(bnd.bars, bar);
         this.onBarUpdate(this.activeSymbol, this.activeTf, bnd, added || isClosed);
-      } else if (Array.isArray(bnd.peers)) {
+        return;
+      }
+
+      // Live updates for Static XAUUSD mode (PAXG main proxy, XAUT & XAUEUR peers)
+      if (this.activeSymbol === 'XAUUSD' && !this.hasBackendProxy && Number.isFinite(bnd.staticRatio)) {
+        const r = bnd.staticRatio;
+        const scaleBar = b => ({
+          ...b,
+          o: Math.round(b.o * r * 100) / 100,
+          h: Math.round(b.h * r * 100) / 100,
+          l: Math.round(b.l * r * 100) / 100,
+          c: Math.round(b.c * r * 100) / 100
+        });
+        if (sym === 'PAXGUSDT') {
+          const sb = scaleBar(bar);
+          const added = updateArr(bnd.bars, sb);
+          if (Array.isArray(bnd.lastEurBars) && bnd.lastEurBars.length) {
+            const xauEurPeer = (bnd.peers || []).find(p => p.name === 'XAUEUR');
+            if (xauEurPeer) {
+              const latestCross = this._buildXauEurCross([sb], bnd.lastEurBars);
+              if (latestCross.length) updateArr(xauEurPeer.bars, latestCross[0]);
+            }
+          }
+          this.onBarUpdate('XAUUSD', this.activeTf, bnd, added || isClosed);
+          return;
+        }
+        if (sym === 'XAUTUSDT') {
+          const p = (bnd.peers || []).find(x => x.name === 'XAUT');
+          if (p) updateArr(p.bars, scaleBar(bar));
+          return;
+        }
+        if (sym === 'EURUSDT' && Array.isArray(bnd.lastEurBars)) {
+          updateArr(bnd.lastEurBars, bar);
+          return;
+        }
+      }
+
+      if (Array.isArray(bnd.peers)) {
         const peer = bnd.peers.find(p => p.name === sym);
-        if (peer) updateArr(peer.bars);
+        if (peer) updateArr(peer.bars, bar);
       }
     }
 
@@ -717,9 +875,13 @@
     }
   }
 
-  root.BandzFeedManager = {
+  const exported = {
     MARKETS,
     TF_TO_SEC,
     LiveFeedManager
   };
-}(typeof self !== 'undefined' ? self : this));
+  if (typeof module === 'object' && module.exports) {
+    module.exports = exported;
+  }
+  root.BandzFeedManager = exported;
+}(typeof self !== 'undefined' ? self : globalThis));

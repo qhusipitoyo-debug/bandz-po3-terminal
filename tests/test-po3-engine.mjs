@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const Engine = require('../po3-engine.js');
+const Stats = require('../po3-stats.js');
 const { TradeDesk } = require('../trade-desk.js');
 
 // Helper: construct deterministic 5m bars aligned to NY-anchored 90m buckets (18:00 NY = 22:00 UTC in EDT / 23:00 UTC in EST)
@@ -24,7 +25,60 @@ function testTimeframeAndBuckets() {
   const bNext = Engine.poBucket(baseT + 90 * 60000, '90', 'America/New_York', 18);
   assert.equal(b0, b1);
   assert.equal(bNext, b0 + 1);
+
+  // Verify 1W boundary in poHtfSpan opens Monday 00:00 UTC (not Thursday epoch day 0)
+  const wedT = Date.UTC(2026, 11, 2, 12, 0, 0); // Wednesday Dec 2, 2026
+  const [wkO, wkC] = Engine.poHtfSpan(wedT, '1W', NaN, 'America/New_York', 18, true);
+  assert.equal(new Date(wkO).getUTCDay(), 1, '1W open must align to Monday 00:00 UTC');
+  assert.equal(wkC - wkO, 604800000);
   console.log('✓ testTimeframeAndBuckets passed');
+}
+
+function testLastBarConfirmationAndFeedGuards() {
+  const { LiveFeedManager } = require('../feed-manager.js');
+
+  // Verify CISD on final closed bar confirms when nowMs > bar.tc even without lastBarConfirmed
+  const t0 = Date.UTC(2026, 6, 15, 22, 0, 0);
+  const bars = [
+    makeBar(t0, 100, 101, 99.5, 99.8),
+    makeBar(t0 + 300000, 99.8, 100, 98.5, 98.8),
+    makeBar(t0 + 600000, 98.8, 101.2, 98.6, 101.0) // closes above 100 -> bull CISD
+  ];
+  const unconfirmed = Engine.analyze({ bars, assetClass: 'crypto', chartTf: '5m', nowMs: bars[2].t + 10000 });
+  const closedByTime = Engine.analyze({ bars, assetClass: 'crypto', chartTf: '5m', nowMs: bars[2].tc + 1000 });
+  assert.equal(unconfirmed.poCisds.length, 0, 'Live forming bar must not confirm CISD prematurely');
+  assert.equal(closedByTime.poCisds.length, 1, 'Closed final bar (nowMs > tc) must confirm CISD immediately');
+
+  // Verify FeedManager._syncXauLiveCandle locks quoteBasis without mutating prior closed bars
+  const fm = new LiveFeedManager({});
+  fm.activeTf = '5m';
+  const nowBucket = Math.floor(Date.now() / 300000) * 300000;
+  const xauBnd = {
+    bars: [{ t: nowBucket - 300000, tc: nowBucket - 1, o: 3680, h: 3682, l: 3679, c: 3681, v: 10 }]
+  };
+  const rolled = fm._syncXauLiveCandle('XAUUSD', xauBnd, 3661); // $20 spot-vs-futures basis
+  assert.equal(rolled, true);
+  assert.equal(xauBnd.bars.length, 2);
+  assert.equal(xauBnd.bars[0].c, 3681, 'Previous closed bar must remain untouched');
+  assert.equal(xauBnd.bars[1].c, 3681, 'Locked quoteBasis must keep futures+spot continuous without fake spike');
+
+  // Verify non-XAU closed bar is never overwritten if nowBucket > last.t while WS is connected
+  fm.binanceConnected = true;
+  const btcBnd = {
+    bars: [{ t: nowBucket - 300000, tc: nowBucket - 1, o: 60000, h: 60100, l: 59900, c: 60050, v: 5 }]
+  };
+  const btcRes = fm._syncXauLiveCandle('BTCUSDT', btcBnd, 61000);
+  assert.equal(btcRes, null);
+  assert.equal(btcBnd.bars[0].c, 60050);
+
+  // Verify XAUEUR cross construction helper
+  const cross = fm._buildXauEurCross(
+    [{ t: 1000, tc: 2000, o: 3600, h: 3630, l: 3590, c: 3620, v: 1 }],
+    [{ t: 1000, tc: 2000, o: 1.1, h: 1.11, l: 1.09, c: 1.1, v: 1 }]
+  );
+  assert.equal(cross.length, 1);
+  assert.ok(cross[0].o > 3270 && cross[0].o < 3275);
+  console.log('✓ testLastBarConfirmationAndFeedGuards passed');
 }
 
 function testSyntheticBullishPo3AndOrderLifecycle() {
@@ -147,7 +201,45 @@ function testTradeDeskExecution() {
   console.log('✓ testTradeDeskExecution passed (Final Balance: $' + desk.state.balance + ')');
 }
 
+function testStatisticalAuditAndReadiness() {
+  // Wilson CI sanity check
+  const ci = Stats.wilsonCi95(30, 50);
+  assert.ok(ci.low > 45 && ci.high < 74, `Unexpected CI: ${JSON.stringify(ci)}`);
+
+  // Construct 60 synthetic trades with genuine 2:1/4:1 edge (60% win rate) -> READY
+  const makeTrade = (idx, status) => ({
+    side: 1, kind: 'C3', entry: 100, sl: 95, tp1: 110, tp2: 120, sigTime: idx * 3600000, status
+  });
+  const goodTrades = [];
+  for (let i = 0; i < 60; i++) {
+    const st = (i % 5 === 0 || i % 5 === 1) ? -1 : (i % 5 === 2 ? 4 : 3); // 40% SL, 20% TP1+BE (+1R), 40% TP2 (+3R)
+    goodTrades.push(makeTrade(i, st));
+  }
+  const split = Math.floor(goodTrades.length * 0.7);
+  const fullG = Stats.computeTradeMetrics(goodTrades, 50, 0.05);
+  const isG = Stats.computeTradeMetrics(goodTrades.slice(0, split), 50, 0.05);
+  const oosG = Stats.computeTradeMetrics(goodTrades.slice(split), 50, 0.05);
+  const ready = Stats.evaluateReadiness(fullG, isG, oosG);
+  assert.equal(ready.status, 'READY', `Expected READY, got ${ready.status}`);
+  assert.ok(fullG.pValue < 0.05, 'Expected statistically significant p-value < 0.05');
+
+  // Construct losing sequence (70% SL) -> NOT_READY
+  const badTrades = [];
+  for (let i = 0; i < 40; i++) {
+    badTrades.push(makeTrade(i, i % 10 < 7 ? -1 : 4));
+  }
+  const bSplit = Math.floor(badTrades.length * 0.7);
+  const fullB = Stats.computeTradeMetrics(badTrades, 50, 0.05);
+  const isB = Stats.computeTradeMetrics(badTrades.slice(0, bSplit), 50, 0.05);
+  const oosB = Stats.computeTradeMetrics(badTrades.slice(bSplit), 50, 0.05);
+  const notReady = Stats.evaluateReadiness(fullB, isB, oosB);
+  assert.equal(notReady.status, 'NOT_READY');
+  console.log('✓ testStatisticalAuditAndReadiness passed (Good PF OOS:', oosG.profitFactor, '| Bad PF OOS:', oosB.profitFactor + ')');
+}
+
 testTimeframeAndBuckets();
+testLastBarConfirmationAndFeedGuards();
 testSyntheticBullishPo3AndOrderLifecycle();
 testTradeDeskExecution();
+testStatisticalAuditAndReadiness();
 console.log('ALL TESTS PASSED');

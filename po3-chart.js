@@ -246,8 +246,13 @@
       const barToX = idx => plotRight - (rightAnchorBar - idx) * bw;
       const xToBar = x => rightAnchorBar - (plotRight - x) / bw;
 
-      // Time-to-X helper (supports future timestamps beyond N-1)
-      const chartMs = (an.bars.length >= 2) ? Math.max(60000, an.bars[N - 1].t - an.bars[N - 2].t) : 300000;
+      // Time-to-X helper (supports future timestamps beyond N-1 without gap distortion)
+      const tfSec = (root.BandzPo3Engine && typeof root.BandzPo3Engine.tfSeconds === 'function')
+        ? root.BandzPo3Engine.tfSeconds(an.chartTf)
+        : NaN;
+      const chartMs = Number.isFinite(tfSec) && tfSec > 0
+        ? tfSec * 1000
+        : ((an.bars.length >= 2) ? Math.max(60000, an.bars[N - 1].t - an.bars[N - 2].t) : 300000);
       const timeToX = tMs => {
         if (!Number.isFinite(tMs)) return NaN;
         if (tMs <= bars[0].t) {
@@ -805,16 +810,27 @@
             drawOrdLine(yTP1, `rgba(24, 209, 154, ${alpha})`, 1.2, [4, 4]);
             drawOrdLine(yTP2, `rgba(24, 209, 154, ${alpha})`, 1.8);
 
-            // Right-side tags
+            // Right-side tags (keep clear of HTF candle lanes on the right)
+            const lanesStartEdge = (htfActive && laneSlots.length > 0)
+              ? barToX((N - 1) + laneSlots[0].startOffset) - 6
+              : plotRight;
+            const tagRoomRight = lanesStartEdge - x2;
+            const putLeft = tagRoomRight < 190;
+            const tagX = putLeft ? Math.max(plotLeft + 4, Math.min(x2 - 4, lanesStartEdge - 4)) : x2 + 4;
             ctx.font = '700 9.5px "JetBrains Mono", monospace';
-            ctx.textAlign = 'left';
-            ctx.fillStyle = `rgba(93, 183, 232, ${alpha})`;
-            ctx.fillText(`PO3 ENTRY ${fmt(t.entry)} [${an.helpers.poOrdStatusTxt(t)}]`, x2 + 4, yE + 3);
-            ctx.fillStyle = `rgba(255, 100, 125, ${alpha})`;
-            ctx.fillText(`SL ${fmt(t.sl)}`, x2 + 4, ySL + 3);
-            ctx.fillStyle = `rgba(24, 209, 154, ${alpha})`;
-            ctx.fillText(`TP1 ${fmt(t.tp1)} · ${rr1.toFixed(1)}R`, x2 + 4, yTP1 + 3);
-            ctx.fillText(`TP2 ${fmt(t.tp2)} · ${rr2.toFixed(1)}R`, x2 + 4, yTP2 + 3);
+            ctx.textAlign = putLeft ? 'right' : 'left';
+            const drawOrdLbl = (txt, y, col) => {
+              const w = ctx.measureText(txt).width + 6;
+              const bx = putLeft ? tagX - w + 3 : tagX - 3;
+              ctx.fillStyle = 'rgba(4, 12, 19, 0.78)';
+              ctx.fillRect(bx, y - 8, w, 14);
+              ctx.fillStyle = col;
+              ctx.fillText(txt, tagX, y + 3);
+            };
+            drawOrdLbl(`PO3 ENTRY ${fmt(t.entry)} [${an.helpers.poOrdStatusTxt(t)}]`, yE, `rgba(93, 183, 232, ${alpha})`);
+            drawOrdLbl(`SL ${fmt(t.sl)}`, ySL, `rgba(255, 100, 125, ${alpha})`);
+            drawOrdLbl(`TP1 ${fmt(t.tp1)} · ${rr1.toFixed(1)}R`, yTP1, `rgba(24, 209, 154, ${alpha})`);
+            drawOrdLbl(`TP2 ${fmt(t.tp2)} · ${rr2.toFixed(1)}R`, yTP2, `rgba(24, 209, 154, ${alpha})`);
             ctx.restore();
           }
         }

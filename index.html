@@ -376,6 +376,62 @@
       <div class="scanner-grid" id="scannerGrid"></div>
     </div>
 
+    <!-- Statistical Win Rate & Real-Trading Readiness Audit -->
+    <div class="panel-box" style="margin-top:18px;" id="statsAuditPanel">
+      <div class="panel-header">
+        <div>
+          <div class="eyebrow">Validasi Kuantitatif (Walk-Forward 70% In-Sample / 30% Out-of-Sample)</div>
+          <h3>📊 Uji Statistik Winrate &amp; Kelayakan Real Trading</h3>
+          <p>Menguji performa historis mendalam (hingga 2.500 bar/aset) dengan 95% Wilson Confidence Interval, Binomial p-value vs Breakeven, Drawdown, dan konsistensi OOS.</p>
+        </div>
+        <div class="control-group">
+          <select id="auditScope" class="ctrl-select">
+            <option value="all">Semua 6 Market (Emas + Kripto)</option>
+            <option value="active">Market Chart Aktif Saja</option>
+          </select>
+          <select id="auditTf" class="ctrl-select">
+            <option value="5m">TF 5m (~2.500 bar / ~9 hari)</option>
+            <option value="15m" selected>TF 15m (~2.500 bar / ~26 hari)</option>
+            <option value="1h">TF 1H (~1.500 bar / ~62 hari)</option>
+          </select>
+          <label class="pine-toggle" title="Potong biaya spread/komisi realistis sebesar -0.05R per trade">
+            <input type="checkbox" id="auditStressFee" checked> Stress Test Fee (-0.05R)
+          </label>
+          <button class="btn-action" id="btnRunStatsAudit">🧪 Jalankan Uji Statistik</button>
+          <button class="btn-action" id="btnCompareCalib">🔬 Bandingkan Kalibrasi</button>
+        </div>
+      </div>
+
+      <div id="auditVerdictBox" class="audit-verdict">
+        <div>
+          <span class="badge-pill wait" id="auditVerdictBadge">MEMUAT AUDIT...</span>
+          <p id="auditVerdictSummary" style="margin:6px 0 0; font-size:12.5px; color:#dff5fb;">Mengumpulkan data historis mendalam dari Binance Vision &amp; Gold Spot/COMEX...</p>
+        </div>
+        <div class="mono" style="text-align:right; font-size:11.5px; color:var(--muted);" id="auditMetaInfo">–</div>
+      </div>
+
+      <div class="audit-kpi-grid" id="auditKpiGrid"></div>
+
+      <div class="audit-split-grid">
+        <div>
+          <h4 style="font:800 13.5px Manrope; color:var(--aqua); margin:0 0 8px;">✅ 6 Gate Kelayakan Modal Riil (Real Trading Checklist)</h4>
+          <div id="auditGatesList" class="audit-gates-list"></div>
+          <div id="auditRecommendations" style="margin-top:10px; font-size:11.5px; color:var(--amber); line-height:1.5;"></div>
+        </div>
+        <div>
+          <h4 style="font:800 13.5px Manrope; color:var(--aqua); margin:0 0 8px;">📈 Kurva Ekuitas Kumulatif (R-Multiple · 70% IS | 30% OOS)</h4>
+          <div id="auditEquityWrap" class="audit-eq-box"></div>
+        </div>
+      </div>
+
+      <div style="margin-top:16px; overflow-x:auto;">
+        <h4 style="font:800 13.5px Manrope; color:#fff; margin:0 0 8px;">Rincian Uji Statistik per Instrumen</h4>
+        <div id="auditBySymbolWrap"></div>
+      </div>
+
+      <div id="auditCalibCompareWrap" style="margin-top:16px; display:none; overflow-x:auto;"></div>
+    </div>
+
     <div class="footer">
       Bandz Po3 Profiler Web Trading Terminal — Faithful port of <code>Bandz_Po3_Profiler_Calibrated.pine</code> (v6.0) dengan tampilan MacroIntel Glassmorphism. Live feed dari Binance Vision &amp; Gold Spot/COMEX / Deriv WS. Bukan saran finansial.
     </div>
@@ -386,6 +442,7 @@
   <div class="toast-container" id="toastContainer"></div>
 
   <script src="po3-engine.js"></script>
+  <script src="po3-stats.js"></script>
   <script src="feed-manager.js"></script>
   <script src="trade-desk.js"></script>
   <script src="po3-chart.js"></script>

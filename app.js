@@ -5,6 +5,7 @@
   'use strict';
 
   const Engine = window.BandzPo3Engine;
+  const Stats = window.BandzPo3Stats;
   const { MARKETS, LiveFeedManager } = window.BandzFeedManager;
   const { TradeDesk } = window.BandzTradeDesk;
   const ChartClass = window.BandzPo3Chart;
@@ -27,6 +28,8 @@
     lastAnalysisAt: 0,
     analysisTimer: null,
     scannerResults: {},
+    deepDatasetsCache: {},
+    lastAudit: null,
     settings: loadSettings(),
     analysis: null
   };
@@ -758,6 +761,238 @@
     };
   }
 
+  // ── Statistical Winrate & Real-Trading Readiness Audit ────────────────────
+  async function fetchAuditDatasets(scope, tf) {
+    const limit = tf === '1h' ? 1500 : 2500;
+    const syms = scope === 'active' ? [APP.symbol] : Object.keys(MARKETS);
+    const cacheKey = `${scope}:${tf}:${limit}`;
+    if (APP.deepDatasetsCache[cacheKey]) return APP.deepDatasetsCache[cacheKey];
+
+    const datasets = await Promise.all(syms.map(async sym => {
+      try {
+        const bnd = await feed.loadDeepBundle(sym, tf, limit);
+        if (!bnd || !Array.isArray(bnd.bars) || bnd.bars.length < 30) return null;
+        const sp = marketSpec(sym);
+        return {
+          symbol: sym,
+          label: sp.short,
+          assetClass: sp.assetClass,
+          tf,
+          mintick: sp.mintick,
+          digits: sp.digits,
+          bars: bnd.bars,
+          peers: bnd.peers || []
+        };
+      } catch (_) {
+        return null;
+      }
+    }));
+
+    const clean = datasets.filter(Boolean);
+    APP.deepDatasetsCache[cacheKey] = clean;
+    return clean;
+  }
+
+  function renderEquitySvg(curve, isLen) {
+    const pts = Array.isArray(curve) && curve.length >= 2 ? curve : [0, 0];
+    const w = 520, h = 195, padL = 38, padR = 14, padT = 16, padB = 24;
+    let minV = Math.min(0, ...pts), maxV = Math.max(0, ...pts);
+    if (maxV - minV < 1) { maxV += 1; minV -= 1; }
+    const px = i => padL + (i / (pts.length - 1)) * (w - padL - padR);
+    const py = v => padT + (h - padT - padB) * (1 - (v - minV) / (maxV - minV));
+
+    const y0 = py(0);
+    const splitIdx = Math.min(pts.length - 1, Math.max(0, isLen));
+    const xSplit = px(splitIdx);
+
+    const pathIs = pts.slice(0, splitIdx + 1).map((v, i) => `${i === 0 ? 'M' : 'L'}${px(i).toFixed(1)},${py(v).toFixed(1)}`).join(' ');
+    const pathOos = pts.slice(splitIdx).map((v, j) => `${j === 0 ? 'M' : 'L'}${px(splitIdx + j).toFixed(1)},${py(v).toFixed(1)}`).join(' ');
+    const lastV = pts[pts.length - 1];
+    const oosCol = lastV >= pts[splitIdx] ? '#18d19a' : '#ff647d';
+
+    return `
+      <svg viewBox="0 0 ${w} ${h}" width="100%" height="195" style="display:block;">
+        <rect x="${xSplit.toFixed(1)}" y="${padT}" width="${Math.max(0, w - padR - xSplit).toFixed(1)}" height="${h - padT - padB}" fill="rgba(39,213,224,0.06)"/>
+        <line x1="${padL}" y1="${y0.toFixed(1)}" x2="${w - padR}" y2="${y0.toFixed(1)}" stroke="rgba(145,174,184,0.35)" stroke-dasharray="3,3"/>
+        <line x1="${xSplit.toFixed(1)}" y1="${padT}" x2="${xSplit.toFixed(1)}" y2="${h - padB}" stroke="rgba(242,184,75,0.65)" stroke-dasharray="4,3"/>
+        ${pathIs ? `<path d="${pathIs}" fill="none" stroke="#5db7e8" stroke-width="2.2"/>` : ''}
+        ${pathOos ? `<path d="${pathOos}" fill="none" stroke="${oosCol}" stroke-width="2.5"/>` : ''}
+        <text x="${padL - 4}" y="${padT + 8}" fill="#91aeb8" font-size="9" text-anchor="end" font-family="monospace">+${maxV.toFixed(1)}R</text>
+        <text x="${padL - 4}" y="${y0 + 3}" fill="#91aeb8" font-size="9" text-anchor="end" font-family="monospace">0R</text>
+        <text x="${padL - 4}" y="${h - padB}" fill="#91aeb8" font-size="9" text-anchor="end" font-family="monospace">${minV.toFixed(1)}R</text>
+        <text x="${(padL + xSplit) / 2}" y="${h - 6}" fill="#5db7e8" font-size="9.5" text-anchor="middle" font-weight="700" font-family="monospace">In-Sample (70%)</text>
+        <text x="${(xSplit + w - padR) / 2}" y="${h - 6}" fill="${oosCol}" font-size="9.5" text-anchor="middle" font-weight="700" font-family="monospace">Out-of-Sample (30%): ${lastV >= 0 ? '+' : ''}${lastV.toFixed(2)}R</text>
+      </svg>
+    `;
+  }
+
+  function renderStatsAudit(audit) {
+    if (!audit) return;
+    APP.lastAudit = audit;
+    const { full, inSample, outSample, bySymbol, readiness } = audit;
+
+    const vBox = $('#auditVerdictBox');
+    vBox.className = `audit-verdict ${readiness.status.toLowerCase()}`;
+    const vBadge = $('#auditVerdictBadge');
+    vBadge.textContent = `${readiness.badge} (${readiness.passedCount}/${readiness.totalGates} Gates)`;
+    vBadge.className = `badge-pill ${readiness.status === 'READY' ? 'buy' : readiness.status === 'CONDITIONAL' ? 'accent' : 'sell'}`;
+    $('#auditVerdictSummary').textContent = readiness.summary;
+    $('#auditMetaInfo').innerHTML = `TF: <b>${esc(audit.tf.toUpperCase())}</b> · <b>${audit.totalBars.toLocaleString('en-US')}</b> Bars<br>Filter: <b>${esc(audit.strictness)}</b> · Entry: <b>${esc(audit.entryMode)}</b> · Fee: <b>-${audit.feeR}R</b>`;
+
+    const kpis = [
+      {
+        label: 'Win Rate (95% Wilson CI)',
+        val: `${full.winRate}% (±${full.ci95.margin}%)`,
+        sub: `CI [${full.ci95.low}%–${full.ci95.high}%] · TP1: ${full.tp1Rate}% · TP2: ${full.tp2Rate}%`,
+        col: full.ci95.low > full.breakevenWr ? 'var(--green)' : full.winRate >= full.breakevenWr ? 'var(--amber)' : 'var(--red)'
+      },
+      {
+        label: 'Profit Factor (OOS / Full)',
+        val: `${outSample.profitFactor.toFixed(2)} / ${full.profitFactor.toFixed(2)}`,
+        sub: `Gross +${full.grossWinR}R / -${full.grossLossR}R (n=${full.n})`,
+        col: outSample.profitFactor >= 1.25 ? 'var(--green)' : outSample.profitFactor >= 1.0 ? 'var(--amber)' : 'var(--red)'
+      },
+      {
+        label: 'Expectancy & Net R',
+        val: `${full.netR >= 0 ? '+' : ''}${full.netR}R (${full.expectancyR >= 0 ? '+' : ''}${full.expectancyR}R/tr)`,
+        sub: `OOS Net: ${outSample.netR >= 0 ? '+' : ''}${outSample.netR}R · Payoff ${full.payoffRatio}:1`,
+        col: outSample.netR > 0 && full.netR > 0 ? 'var(--green)' : 'var(--red)'
+      },
+      {
+        label: 'Uji Signifikansi (Binomial)',
+        val: `p = ${full.pValue.toFixed(4)}`,
+        sub: `Breakeven WR: ${full.breakevenWr}% · SQN: ${full.sqn}`,
+        col: full.pValue < 0.05 ? 'var(--green)' : 'var(--amber)'
+      },
+      {
+        label: 'Max Drawdown & Streak',
+        val: `-${full.maxDrawdownR}R (${full.maxLossStreak}x SL)`,
+        sub: `Risk of Ruin (20% DD @ 1%): ${full.ruinPct20}%`,
+        col: full.maxDrawdownR <= 8 ? 'var(--aqua)' : 'var(--red)'
+      },
+      {
+        label: 'Walk-Forward (IS → OOS)',
+        val: `${inSample.netR >= 0 ? '+' : ''}${inSample.netR}R → ${outSample.netR >= 0 ? '+' : ''}${outSample.netR}R`,
+        sub: `Sampel IS n=${inSample.n} · OOS n=${outSample.n}`,
+        col: inSample.netR > 0 && outSample.netR > 0 ? 'var(--green)' : 'var(--amber)'
+      }
+    ];
+
+    $('#auditKpiGrid').innerHTML = kpis.map(k => `
+      <div class="audit-kpi" style="border-left-color:${k.col};">
+        <small>${esc(k.label)}</small>
+        <b style="color:${k.col};">${esc(k.val)}</b>
+        <span>${esc(k.sub)}</span>
+      </div>
+    `).join('');
+
+    $('#auditGatesList').innerHTML = readiness.gates.map(g => `
+      <div class="audit-gate-item ${g.passed ? 'pass' : 'fail'}">
+        <div>
+          <b style="color:#fff;">${g.passed ? '✓' : '✗'} ${esc(g.name)}</b>
+          <div style="font-size:10.5px; color:var(--muted);">Syarat: ${esc(g.target)}</div>
+        </div>
+        <div class="mono" style="text-align:right; color:${g.passed ? 'var(--green)' : 'var(--red)'}; font-weight:700;">${esc(g.actual)}</div>
+      </div>
+    `).join('');
+
+    $('#auditRecommendations').innerHTML = readiness.recommendations.length
+      ? `<b>Rekomendasi Kalibrasi:</b><ul style="margin:4px 0 0 18px; padding:0;">${readiness.recommendations.map(r => `<li>${esc(r)}</li>`).join('')}</ul>`
+      : '<span style="color:var(--green);">✓ Semua parameter lulus uji kesiapan statistik. Tetap disiplin manajemen risiko 0.5%–1% per posisi saat live trading.</span>';
+
+    $('#auditEquityWrap').innerHTML = renderEquitySvg(full.equityCurve, inSample.n);
+
+    $('#auditBySymbolWrap').innerHTML = `
+      <table class="data-table mono">
+        <thead>
+          <tr><th>Instrumen</th><th>Bars</th><th>Closed (n)</th><th>TP2 / TP1+BE / SL</th><th>Win Rate (95% CI)</th><th>PF</th><th>Expectancy</th><th>Net R</th><th>Max DD</th></tr>
+        </thead>
+        <tbody>
+          ${bySymbol.map(s => `
+            <tr>
+              <td><b>${esc(s.label)}</b></td>
+              <td>${s.barsCount}</td>
+              <td><b>n=${s.n}</b> <small style="color:var(--muted);">(${s.openRun} open)</small></td>
+              <td><span style="color:var(--green);">${s.tp2Hits}</span> / <span style="color:var(--aqua);">${s.beHits}</span> / <span style="color:var(--red);">${s.slHits}</span></td>
+              <td><b>${s.winRate}%</b> <small style="color:var(--muted);">[${s.ci95.low}–${s.ci95.high}%]</small></td>
+              <td style="color:${s.profitFactor >= 1.25 ? 'var(--green)' : s.profitFactor >= 1 ? 'var(--amber)' : 'var(--red)'};">${s.profitFactor.toFixed(2)}</td>
+              <td style="color:${s.expectancyR >= 0 ? 'var(--green)' : 'var(--red)'};">${s.expectancyR >= 0 ? '+' : ''}${s.expectancyR.toFixed(2)}R</td>
+              <td style="color:${s.netR >= 0 ? 'var(--green)' : 'var(--red)'}; font-weight:800;">${s.netR >= 0 ? '+' : ''}${s.netR.toFixed(2)}R</td>
+              <td style="color:var(--red);">-${s.maxDrawdownR.toFixed(2)}R</td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    `;
+  }
+
+  async function runStatsAudit() {
+    if (!Stats) return;
+    const scope = $('#auditScope') ? $('#auditScope').value : 'all';
+    const tf = $('#auditTf') ? $('#auditTf').value : '15m';
+    const feeR = $('#auditStressFee') && $('#auditStressFee').checked ? 0.05 : 0;
+
+    $('#auditVerdictBadge').textContent = 'MENGHITUNG...';
+    $('#auditVerdictBadge').className = 'badge-pill accent';
+    $('#auditVerdictSummary').textContent = `Mengunduh hingga 2.500 bar historis (${tf.toUpperCase()}) dan menjalankan simulasi Bandz Po3...`;
+
+    const datasets = await fetchAuditDatasets(scope, tf);
+    const audit = Stats.runAudit(datasets, APP.settings, { feeR });
+    renderStatsAudit(audit);
+  }
+
+  async function runCalibrationComparison() {
+    if (!Stats) return;
+    const scope = $('#auditScope') ? $('#auditScope').value : 'all';
+    const tf = $('#auditTf') ? $('#auditTf').value : '15m';
+    const feeR = $('#auditStressFee') && $('#auditStressFee').checked ? 0.05 : 0;
+    const wrap = $('#auditCalibCompareWrap');
+    wrap.style.display = 'block';
+    wrap.innerHTML = '<div style="padding:12px; color:var(--aqua);">Menguji 6 skenario kalibrasi pada data historis mendalam...</div>';
+
+    const datasets = await fetchAuditDatasets(scope, tf);
+    const rows = Stats.compareCalibrations(datasets, APP.settings, { feeR });
+
+    wrap.innerHTML = `
+      <h4 style="font:800 13.5px Manrope; color:var(--aqua); margin:0 0 8px;">🔬 Perbandingan Skenario Kalibrasi (${esc(tf.toUpperCase())} · Fee -${feeR}R)</h4>
+      <table class="data-table mono">
+        <thead>
+          <tr><th>Skenario Kalibrasi</th><th>n</th><th>Win Rate (95% CI)</th><th>PF Full</th><th>PF OOS</th><th>Net R</th><th>OOS Net R</th><th>p-value</th><th>Status</th><th>Aksi</th></tr>
+        </thead>
+        <tbody>
+          ${rows.map((r, idx) => `
+            <tr>
+              <td><b>${esc(r.name)}</b></td>
+              <td>${r.n}</td>
+              <td>${r.winRate}% <small style="color:var(--muted);">[${r.ciLow}–${r.ciHigh}%]</small></td>
+              <td>${r.pfFull.toFixed(2)}</td>
+              <td style="color:${r.pfOos >= 1.25 ? 'var(--green)' : r.pfOos >= 1 ? 'var(--amber)' : 'var(--red)'};">${r.pfOos.toFixed(2)}</td>
+              <td style="color:${r.netR >= 0 ? 'var(--green)' : 'var(--red)'};">${r.netR >= 0 ? '+' : ''}${r.netR.toFixed(2)}R</td>
+              <td style="color:${r.oosNetR >= 0 ? 'var(--green)' : 'var(--red)'};">${r.oosNetR >= 0 ? '+' : ''}${r.oosNetR.toFixed(2)}R</td>
+              <td>${r.pValue.toFixed(3)}</td>
+              <td><span class="badge-pill ${r.status === 'READY' ? 'buy' : r.status === 'CONDITIONAL' ? 'accent' : 'sell'}">${esc(r.status)}</span></td>
+              <td><button class="btn-action" data-apply-calib="${idx}">Terapkan</button></td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    `;
+
+    wrap.querySelectorAll('[data-apply-calib]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-apply-calib'));
+        const picked = rows[idx];
+        if (!picked) return;
+        Object.assign(APP.settings, picked.patch);
+        saveSettings();
+        syncPineInputsFromState();
+        runPo3Analysis(true);
+        runStatsAudit();
+        showToast('Kalibrasi Diterapkan', `${picked.name} aktif di chart & diuji ulang.`, 'bull');
+      });
+    });
+  }
+
   // ── Bind All UI Controls ──────────────────────────────────────────────────
   function syncPineInputsFromState() {
     document.querySelectorAll('[data-cfg]').forEach(el => {
@@ -962,6 +1197,11 @@
     });
 
     $('#btnScanAll').addEventListener('click', scanAllMarkets);
+    if ($('#btnRunStatsAudit')) $('#btnRunStatsAudit').addEventListener('click', runStatsAudit);
+    if ($('#btnCompareCalib')) $('#btnCompareCalib').addEventListener('click', runCalibrationComparison);
+    if ($('#auditStressFee')) $('#auditStressFee').addEventListener('change', runStatsAudit);
+    if ($('#auditTf')) $('#auditTf').addEventListener('change', runStatsAudit);
+    if ($('#auditScope')) $('#auditScope').addEventListener('change', runStatsAudit);
   }
 
   // ── Boot ──────────────────────────────────────────────────────────────────
@@ -983,6 +1223,7 @@
     setInterval(tickCountdowns, 1000);
 
     await feed.start(APP.symbol, APP.tf);
-    scanAllMarkets();
+    await scanAllMarkets();
+    runStatsAudit();
   });
 }());
