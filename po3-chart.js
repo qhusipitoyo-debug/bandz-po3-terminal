@@ -667,7 +667,24 @@
         }
       }
 
-      // ── 5) Main Chart Candlesticks ─────────────────────────────────────────
+      // ── 5) Main Chart Candlesticks & EMA(200) Trend Line ──────────────────
+      if (cfg.poTrendFilter === 'EMA200' && Array.isArray(an.ema200) && an.ema200.length === N) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(242, 184, 75, 0.52)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        let started = false;
+        for (let i = visStartIdx; i <= visEndIdx; i++) {
+          const ev = an.ema200[i];
+          if (!Number.isFinite(ev)) continue;
+          const ex = barToX(i);
+          const ey = priceToY(ev);
+          if (!started) { ctx.moveTo(ex, ey); started = true; }
+          else ctx.lineTo(ex, ey);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
       const cBodyW = Math.max(1.5, Math.min(18, bw * 0.68));
       for (let i = visStartIdx; i <= visEndIdx; i++) {
         const b = bars[i];

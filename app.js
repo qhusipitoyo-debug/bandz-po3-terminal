@@ -10,7 +10,7 @@
   const { TradeDesk } = window.BandzTradeDesk;
   const ChartClass = window.BandzPo3Chart;
 
-  const SETTINGS_KEY = 'bandz_po3_settings_v1';
+  const SETTINGS_KEY = 'bandz_po3_settings_v2';
   const $ = sel => document.querySelector(sel);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -763,7 +763,7 @@
 
   // ── Statistical Winrate & Real-Trading Readiness Audit ────────────────────
   async function fetchAuditDatasets(scope, tf) {
-    const limit = tf === '1h' ? 1500 : 2500;
+    const limit = tf === '1h' ? 3000 : 6000;
     const syms = scope === 'active' ? [APP.symbol] : Object.keys(MARKETS);
     const cacheKey = `${scope}:${tf}:${limit}`;
     if (APP.deepDatasetsCache[cacheKey]) return APP.deepDatasetsCache[cacheKey];
@@ -837,7 +837,7 @@
     vBadge.textContent = `${readiness.badge} (${readiness.passedCount}/${readiness.totalGates} Gates)`;
     vBadge.className = `badge-pill ${readiness.status === 'READY' ? 'buy' : readiness.status === 'CONDITIONAL' ? 'accent' : 'sell'}`;
     $('#auditVerdictSummary').textContent = readiness.summary;
-    $('#auditMetaInfo').innerHTML = `TF: <b>${esc(audit.tf.toUpperCase())}</b> · <b>${audit.totalBars.toLocaleString('en-US')}</b> Bars<br>Filter: <b>${esc(audit.strictness)}</b> · Entry: <b>${esc(audit.entryMode)}</b> · Fee: <b>-${audit.feeR}R</b>`;
+    $('#auditMetaInfo').innerHTML = `TF: <b>${esc(audit.tf.toUpperCase())}</b> · <b>${audit.totalBars.toLocaleString('en-US')}</b> Bars · <b>${esc(audit.preset || '')}</b><br>Trend: <b>${esc(audit.trendFilter || 'Off')}</b> · Entry: <b>${esc(audit.entryMode)}</b> · Fee: <b>-${audit.feeR}R</b>`;
 
     const kpis = [
       {
@@ -934,7 +934,7 @@
 
     $('#auditVerdictBadge').textContent = 'MENGHITUNG...';
     $('#auditVerdictBadge').className = 'badge-pill accent';
-    $('#auditVerdictSummary').textContent = `Mengunduh hingga 2.500 bar historis (${tf.toUpperCase()}) dan menjalankan simulasi Bandz Po3...`;
+    $('#auditVerdictSummary').textContent = `Mengunduh hingga ${tf === '1h' ? '3.000' : '6.000'} bar historis (${tf.toUpperCase()}) dan menjalankan simulasi Bandz Po3 (${APP.settings.poTrendFilter || 'Off'} · ${APP.settings.poPreset})...`;
 
     const datasets = await fetchAuditDatasets(scope, tf);
     const audit = Stats.runAudit(datasets, APP.settings, { feeR });

@@ -330,6 +330,8 @@
       feeR,
       strictness: cfg.poSpotStrict,
       entryMode: cfg.poOrdEntryMode,
+      trendFilter: cfg.poTrendFilter || 'Off',
+      preset: cfg.poPreset || '6H / 90m',
       full,
       inSample,
       outSample,
@@ -339,13 +341,32 @@
   }
 
   function compareCalibrations(datasets, baseSettings, opts = {}) {
+    const vanillaBase = Engine.VANILLA_SETTINGS || {};
     const scenarios = [
-      { name: 'Calibrated (Default v6)', patch: { poSpotStrict: 'Calibrated', poOrdEntryMode: 'Near edge', poSlAtrFloor: 0.25 } },
-      { name: 'Calibrated · Midpoint', patch: { poSpotStrict: 'Calibrated', poOrdEntryMode: 'Midpoint', poSlAtrFloor: 0.35 } },
-      { name: 'Calibrated · Market', patch: { poSpotStrict: 'Calibrated', poOrdEntryMode: 'Market', poSlAtrFloor: 0.25 } },
-      { name: 'Easy (CISD or SMT)', patch: { poSpotStrict: 'Easy', poOrdEntryMode: 'Near edge', poSlAtrFloor: 0.25 } },
-      { name: 'Medium (CISD + SMT)', patch: { poSpotStrict: 'Medium', poOrdEntryMode: 'Near edge', poSlAtrFloor: 0.25 } },
-      { name: 'Open (Semua Seq C3+)', patch: { poSpotStrict: 'Open', poOrdEntryMode: 'Near edge', poSlAtrFloor: 0.25 } }
+      {
+        name: 'Ready v6.1 (4H/1H + EMA200 + Mid + RR 1.5/3.5)',
+        patch: { poPreset: '4H / 1H', poTrendFilter: 'EMA200', poSpotStrict: 'Calibrated', poOrdEntryMode: 'Midpoint', poSlAtrFloor: 0.5, poOrdTp1Mode: 'RR', poOrdTp1Rr: 1.5, poOrdTp2Mode: 'RR', poOrdTp2Rr: 3.5 }
+      },
+      {
+        name: '4H/1H + EMA200 + Midpoint + C1 Targets',
+        patch: { poPreset: '4H / 1H', poTrendFilter: 'EMA200', poSpotStrict: 'Calibrated', poOrdEntryMode: 'Midpoint', poSlAtrFloor: 0.5, poOrdTp1Mode: 'C1 midpoint', poOrdTp1Rr: 2.0, poOrdTp2Mode: 'C1 opposite extreme', poOrdTp2Rr: 4.0 }
+      },
+      {
+        name: 'Easy + 4H/1H + EMA200 + Mid + ATR 0.5',
+        patch: { poPreset: '4H / 1H', poTrendFilter: 'EMA200', poSpotStrict: 'Easy', poOrdEntryMode: 'Midpoint', poSlAtrFloor: 0.5, poOrdTp1Mode: 'C1 midpoint', poOrdTp2Mode: 'C1 opposite extreme' }
+      },
+      {
+        name: '4H/1H + EMA200 + Market + RR 1.5/3.5',
+        patch: { poPreset: '4H / 1H', poTrendFilter: 'EMA200', poSpotStrict: 'Calibrated', poOrdEntryMode: 'Market', poSlAtrFloor: 0.5, poOrdTp1Mode: 'RR', poOrdTp1Rr: 1.5, poOrdTp2Mode: 'RR', poOrdTp2Rr: 3.5 }
+      },
+      {
+        name: 'Medium + 4H/1H + EMA200 + Mid + ATR 0.5',
+        patch: { poPreset: '4H / 1H', poTrendFilter: 'EMA200', poSpotStrict: 'Medium', poOrdEntryMode: 'Midpoint', poSlAtrFloor: 0.5, poOrdTp1Mode: 'RR', poOrdTp1Rr: 1.5, poOrdTp2Mode: 'RR', poOrdTp2Rr: 3.5 }
+      },
+      {
+        name: 'Vanilla Pine v6.0 (Original Tanpa Trend Filter)',
+        patch: { ...vanillaBase }
+      }
     ];
 
     return scenarios.map(sc => {

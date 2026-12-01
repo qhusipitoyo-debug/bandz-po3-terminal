@@ -43,7 +43,8 @@
     // 1 · Setup
     poAutoHtf: true,
     poAutoCount: true,
-    poPreset: '6H / 90m', // '4H / 1H' | '6H / 90m' | '7H / 1H'
+    poPreset: '4H / 1H', // '4H / 1H' | '6H / 90m' | '7H / 1H'
+    poTrendFilter: 'EMA200', // 'EMA200' | 'Off' (institutional trend alignment)
     poL1On: true, poL1Tf: '30', poL1N: 8,
     poL2On: true, poL2Tf: '90', poL2N: 6,
     poL3On: true, poL3Tf: '360', poL3N: 3,
@@ -150,12 +151,12 @@
     poOrdCisd: true,
     poOrdC3: true,
     poOrdC4: true,
-    poOrdEntryMode: 'Near edge', // Near edge | Midpoint | Far edge | Market
+    poOrdEntryMode: 'Midpoint', // Near edge | Midpoint | Far edge | Market
     poOrdSlBuf: 10.0,
-    poOrdTp1Mode: 'C1 midpoint', // RR | C1 midpoint | C1 opposite extreme
-    poOrdTp1Rr: 2.0,
-    poOrdTp2Mode: 'C1 opposite extreme', // RR | C1 opposite extreme
-    poOrdTp2Rr: 4.0,
+    poOrdTp1Mode: 'RR', // RR | C1 midpoint | C1 opposite extreme
+    poOrdTp1Rr: 1.5,
+    poOrdTp2Mode: 'RR', // RR | C1 opposite extreme
+    poOrdTp2Rr: 3.5,
     poOrdKeep: 4,
     poOrdExpire: 48,
     poOrdExtend: 8,
@@ -176,11 +177,24 @@
     // 11 · Signal quality (anti-fake)
     poSigCloseDir: true,
     poSigWickPct: 0.0,
-    poSlAtrFloor: 0.25,
+    poSlAtrFloor: 0.5,
 
     // Market metadata defaults
     mintick: 0.01,
     digits: 2
+  };
+
+  // Preserved raw Pine v6.0 defaults for side-by-side statistical comparison
+  const VANILLA_SETTINGS = {
+    ...DEFAULT_SETTINGS,
+    poPreset: '6H / 90m',
+    poTrendFilter: 'Off',
+    poOrdEntryMode: 'Near edge',
+    poOrdTp1Mode: 'C1 midpoint',
+    poOrdTp1Rr: 2.0,
+    poOrdTp2Mode: 'C1 opposite extreme',
+    poOrdTp2Rr: 4.0,
+    poSlAtrFloor: 0.25
   };
 
   function tfSeconds(tf) {
@@ -407,6 +421,19 @@
     return atr;
   }
 
+  function computeEma(bars, len) {
+    const n = bars.length;
+    const ema = new Array(n).fill(NaN);
+    if (n === 0 || len <= 0) return ema;
+    const k = 2 / (len + 1);
+    let prev = bars[0].c;
+    for (let i = 0; i < n; i++) {
+      prev = i === 0 ? bars[0].c : bars[i].c * k + prev * (1 - k);
+      ema[i] = prev;
+    }
+    return ema;
+  }
+
   /**
    * Run Bandz Po3 Profiler on historical+live bars and correlated peers.
    * @param {Object} params
@@ -544,6 +571,14 @@
     const poCoT = new Array(5).fill(NaN);
 
     const atrArr = computeAtr14(bars);
+    const ema200Arr = cfg.poTrendFilter === 'EMA200' ? computeEma(bars, 200) : null;
+
+    function poTrendOk(side, barIdx) {
+      if (!ema200Arr || barIdx < 0 || barIdx >= bars.length) return true;
+      const ev = ema200Arr[barIdx];
+      if (!Number.isFinite(ev)) return true;
+      return side === 1 ? bars[barIdx].c >= ev : bars[barIdx].c <= ev;
+    }
 
     // Helper functions operating over current bar state
     function getPeerOhlc(barT) {
@@ -1047,6 +1082,7 @@
 
     function poMakeTrade(rc, kind, entry0, barIdx, barT, atr14) {
       if (!cfg.poOrdOn || !Number.isFinite(entry0) || !Number.isFinite(rc.c2Wick) || !Number.isFinite(rc.c2Rng)) return null;
+      if (!poTrendOk(rc.side, barIdx)) return null;
       if (poOrdCount(rc.side, rc.c2StartBar) >= cfg.poOrdMaxPer) return null;
       const slip = cfg.poOrdSlip * mintick;
       const market = kind === 'CISD' || cfg.poOrdEntryMode === 'Market';
@@ -1742,6 +1778,9 @@
           !(rc.side === 1 ? rc.c3Close > rc.c2Close : rc.c3Close < rc.c2Close)) miss += ' C3-dir';
         return `filter ${cfg.poSpotStrict} needs:${miss}`;
       }
+      if (!poTrendOk(rc.side, bars.length - 1)) {
+        return `counter-trend vs EMA(200) (${rc.side === 1 ? 'harga < EMA200' : 'harga > EMA200'})`;
+      }
       if (rc.cisdTried) return 'CISD order skipped (risk % / min TP1 R)';
       return 'waiting T-Spot retrace';
     }
@@ -2026,6 +2065,7 @@
       signalMarkers,
       alertLog,
       peerStatus,
+      ema200: ema200Arr,
       levels: {
         pdh: poPdh, pdhT: poPdhT,
         pdl: poPdl, pdlT: poPdlT,
@@ -2080,6 +2120,7 @@
 
   return {
     DEFAULT_SETTINGS,
+    VANILLA_SETTINGS,
     tfSeconds,
     fmtTf,
     tfLogo,
@@ -2089,6 +2130,7 @@
     poBucket,
     poHtfSpan,
     computeAtr14,
+    computeEma,
     analyze
   };
 }));

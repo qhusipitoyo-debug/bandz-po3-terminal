@@ -70,7 +70,7 @@ def _interval_ms(interval: str) -> int:
 
 def fetch_binance_klines(symbol: str, interval: str = "5m", limit: int = 720):
     iv = "1h" if interval == "60" else interval
-    lim = max(50, min(int(limit), 3000))
+    lim = max(50, min(int(limit), 6000))
     ttl = 60.0 if lim > 1000 else _CACHE_TTL_CANDLES
     cache_key = f"bn:{symbol}:{iv}:{lim}"
     now = time.time()
@@ -152,11 +152,13 @@ def fetch_yahoo_klines(yahoo_sym: str, interval: str = "5m", limit: int = 720):
         "1h": "1mo",
         "1d": "2y",
     }
-    lim = max(50, min(int(limit), 5000))
+    lim = max(50, min(int(limit), 6000))
     if lim > 1000:
-        rng_map["1m"] = "5d"
-        rng_map["5m"] = "1mo"
-        rng_map["1h"] = "3mo"
+        rng_map["1m"] = "7d"
+        rng_map["5m"] = "60d"
+        rng_map["15m"] = "60d"
+        rng_map["30m"] = "60d"
+        rng_map["1h"] = "1y"
     rng = rng_map.get(y_iv, "1mo")
     ttl = 60.0 if lim > 1000 else _CACHE_TTL_CANDLES
     cache_key = f"yh:{yahoo_sym}:{interval}:{lim}"
@@ -343,7 +345,7 @@ def build_synthetic_cross(xau_bars, fx_bars):
 
 def fetch_po3_bundle(symbol: str, interval: str = "5m", limit: int = 720):
     sym = symbol.upper()
-    lim = max(100, min(int(limit), 3000))
+    lim = max(100, min(int(limit), 6000))
     ttl = 60.0 if lim > 1000 else _CACHE_TTL_CANDLES
     bkey = f"bundle:{sym}:{interval}:{lim}"
     now = time.time()

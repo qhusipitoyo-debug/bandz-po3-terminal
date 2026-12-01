@@ -429,7 +429,7 @@
 
     async fetchBinanceCandlesDirect(symbol, tf, limit = 720) {
       const iv = TF_TO_BINANCE[tf] || '5m';
-      const target = Math.max(50, Math.min(Number(limit) || 720, 3000));
+      const target = Math.max(50, Math.min(Number(limit) || 720, 6000));
       let bars = [];
       let remaining = target;
       let endTime = null;
@@ -459,7 +459,7 @@
       return bars.slice(-target);
     }
 
-    async loadDeepBundle(symbol, tf, limit = 2500) {
+    async loadDeepBundle(symbol, tf, limit = 6000) {
       const hasProxy = await this.detectBackendProxy();
       if (hasProxy) {
         try {

@@ -8,6 +8,8 @@ Web trading terminal interaktif hasil port penuh dari indikator TradingView **`B
    - **HTF Candle Cutter (NY-Anchored 18:00)**: 3 lane HTF paralel (`30m`, `90m`, `6H` / `4H / 1H` / `7H / 1H`) lengkap dengan FVG, VI, Midpoint, Sweep lines, PSP highlight, High/Low time stamps, dan **live countdown timer**.
    - **Po3 Sequence Profiler (`C1 ACC` → `C2 MANIP` → `C3 DIST` → `C4 CONT`)**: Deteksi `xC2`, filter phantom-C2, C1 sweep depth check, C2 reclaim check, dan T-Spot zones (`Close → range %` & `C2 open → wick %`).
    - **Calibrated Strictness & Anti-Fake Gate**: Pilihan filter `Calibrated`, `Open`, `Easy`, `Medium`, `Hard`, `Max` + `Signal bar close with sequence` + `Rejection wick %`.
+   - **Institutional Readiness Calibration (v6.1)**: Filter alignment tren **`EMA(200)`** (toggleable ke `Vanilla Pine v6.0`), `Ladder 4H / 1H`, `Midpoint` T-Spot entry, `SL ATR Floor 0.50`, dan target `TP1 1.5R / TP2 3.5R` yang tervalidasi Walk-Forward OOS.
+   - **Uji Statistik Winrate & Kelayakan Real Trading**: Panel kuantitatif walk-forward (70% IS / 30% OOS) pada hingga 6.000 bar/aset dengan 95% Wilson CI, Exact Binomial p-value, Profit Factor, Drawdown/Streak, dan 6 Gate Checklist.
    - **CISD + 3m/5m MTF Aggregation + STDV Projection (`-2, -2.5, -4, -4.5`)**.
    - **SMT & SSMT Multi-Asset Divergence**: Otomatis menarik data aset korelasi real-time (`BTC ↔ ETH/SOL/XRP`, `XAU/USD ↔ SI1!/XAUEUR/XAUGBP`) untuk memvalidasi SMT, SSMT kuartal 90m/6H, dan PSP.
    - **Entry FVGs, Key Opens & HTF Liquidity**: PDH, PDL, PD-EQ, Daily/Weekly Open, NY Auto Opens, Vertical Opens, dan HTF `BSL / SSL`.

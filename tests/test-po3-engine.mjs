@@ -137,6 +137,7 @@ function testSyntheticBullishPo3AndOrderLifecycle() {
     assetClass: 'crypto',
     chartTf: '5m',
     settings: {
+      ...Engine.VANILLA_SETTINGS,
       poPreset: '6H / 90m',
       poSourceSel: 'HTF 2', // force 90m lane on 54 bars
       poOrdCisd: false,     // isolate C3 T-Spot order test
@@ -237,9 +238,47 @@ function testStatisticalAuditAndReadiness() {
   console.log('✓ testStatisticalAuditAndReadiness passed (Good PF OOS:', oosG.profitFactor, '| Bad PF OOS:', oosB.profitFactor + ')');
 }
 
+function testInstitutionalTrendCalibration() {
+  const t0 = Date.UTC(2026, 6, 15, 22, 0, 0);
+  // Build downtrend warmup (1200 -> 1005) then bullish sweep C2/C3 BELOW EMA200 so EMA200 blocks counter-trend BUY
+  const barsDown = [], peersDown = [];
+  for (let i = 0; i < 18; i++) {
+    const px = 1200 - i * 10; // steady downtrend above current level so EMA200 stays > 1050
+    barsDown.push(makeBar(t0 + i * 300000, px + 2, px + 5, px - 5, px));
+    peersDown.push(makeBar(t0 + i * 300000, px + 2, px + 5, px - 5, px));
+  }
+  // C1 range [1000..1030], C2 sweeps 997 & closes 1003, C3 triggers below EMA200 -> must be filtered!
+  for (let i = 18; i < 54; i++) {
+    const t = t0 + i * 300000;
+    let o = 1003, h = 1005, l = 1001, c = 1003.5;
+    if (i < 36) {
+      o = 1005; h = i === 22 ? 1030 : 1007; l = i === 25 ? 1000 : 1002; c = 1004.5;
+    } else if (i === 38) { o = 1002.5; h = 1003; l = 999; c = 999.5; }
+    else if (i === 39) { o = 999.5; h = 1000; l = 997; c = 998; }
+    else if (i === 40) { o = 998; h = 1004; l = 997.8; c = 1003.5; }
+    const pLow = i === 39 ? 1000.5 : l;
+    barsDown.push(makeBar(t, o, h, l, c));
+    peersDown.push(makeBar(t, o, h, pLow, c));
+  }
+  const filteredRes = Engine.analyze({
+    bars: barsDown,
+    peers: [{ name: 'ETHUSDT', logo: 'eth', invert: false, bars: peersDown }],
+    assetClass: 'crypto',
+    chartTf: '5m',
+    settings: { ...Engine.DEFAULT_SETTINGS, poPreset: '6H / 90m', poSourceSel: 'HTF 2', mintick: 0.01, digits: 2 },
+    lastBarConfirmed: true,
+    nowMs: barsDown[barsDown.length - 1].t
+  });
+  const counterBuys = filteredRes.poTrades.filter(t => t.side === 1);
+  assert.equal(counterBuys.length, 0, 'EMA200 trend filter must block counter-trend BUY when price < EMA200');
+  assert.ok(Array.isArray(filteredRes.ema200) && filteredRes.ema200.length === barsDown.length);
+  console.log('✓ testInstitutionalTrendCalibration passed');
+}
+
 testTimeframeAndBuckets();
 testLastBarConfirmationAndFeedGuards();
 testSyntheticBullishPo3AndOrderLifecycle();
+testInstitutionalTrendCalibration();
 testTradeDeskExecution();
 testStatisticalAuditAndReadiness();
 console.log('ALL TESTS PASSED');

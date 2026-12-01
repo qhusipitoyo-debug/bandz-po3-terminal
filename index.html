@@ -97,6 +97,12 @@
         </div>
 
         <div class="pine-grid" id="pineInputsGrid">
+          <label class="pine-field"><span>Trend Alignment Filter</span>
+            <select data-cfg="poTrendFilter" class="ctrl-select">
+              <option value="EMA200">EMA(200) Aligned (Ready)</option>
+              <option value="Off">Off (Vanilla Pine v6.0)</option>
+            </select>
+          </label>
           <label class="pine-field"><span>Entry Mode (C3/C4)</span>
             <select data-cfg="poOrdEntryMode" class="ctrl-select">
               <option value="Near edge">Near edge</option>
@@ -382,7 +388,7 @@
         <div>
           <div class="eyebrow">Validasi Kuantitatif (Walk-Forward 70% In-Sample / 30% Out-of-Sample)</div>
           <h3>📊 Uji Statistik Winrate &amp; Kelayakan Real Trading</h3>
-          <p>Menguji performa historis mendalam (hingga 2.500 bar/aset) dengan 95% Wilson Confidence Interval, Binomial p-value vs Breakeven, Drawdown, dan konsistensi OOS.</p>
+          <p>Menguji performa historis mendalam (hingga 6.000 bar/aset) dengan 95% Wilson Confidence Interval, Binomial p-value vs Breakeven, Drawdown, dan konsistensi OOS.</p>
         </div>
         <div class="control-group">
           <select id="auditScope" class="ctrl-select">
@@ -390,9 +396,9 @@
             <option value="active">Market Chart Aktif Saja</option>
           </select>
           <select id="auditTf" class="ctrl-select">
-            <option value="5m">TF 5m (~2.500 bar / ~9 hari)</option>
-            <option value="15m" selected>TF 15m (~2.500 bar / ~26 hari)</option>
-            <option value="1h">TF 1H (~1.500 bar / ~62 hari)</option>
+            <option value="5m">TF 5m (~6.000 bar / ~21 hari)</option>
+            <option value="15m" selected>TF 15m (~6.000 bar / ~62 hari)</option>
+            <option value="1h">TF 1H (~3.000 bar / ~125 hari)</option>
           </select>
           <label class="pine-toggle" title="Potong biaya spread/komisi realistis sebesar -0.05R per trade">
             <input type="checkbox" id="auditStressFee" checked> Stress Test Fee (-0.05R)
