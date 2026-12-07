@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const fs = require('node:fs');
+const path = require('node:path');
 const Engine = require('../po3-engine.js');
 const Stats = require('../po3-stats.js');
 const Macro = require('../po3-macro.js');
-const { TradeDesk } = require('../trade-desk.js');
+const { TradeDesk, contractSizeFor } = require('../trade-desk.js');
 
 // Helper: construct deterministic 5m bars aligned to NY-anchored 90m buckets (18:00 NY = 22:00 UTC in EDT / 23:00 UTC in EST)
 function makeBar(t, o, h, l, c) {
@@ -168,6 +170,11 @@ function testTradeDeskExecution() {
   const desk = new TradeDesk();
   desk.resetAccount(10000);
 
+  // Contract sizing: XAUUSD is quoted in lots where 1 lot = 100 oz (MT5/COMEX)
+  assert.equal(contractSizeFor('XAUUSD'), 100, 'XAUUSD contract size must be 100 (1 lot = 100 oz)');
+  assert.equal(contractSizeFor('BTCUSDT'), 1, 'Crypto contract size must be 1 unit = 1 coin');
+  assert.equal(contractSizeFor('UNKNOWNPAIR'), 1, 'Unknown symbols must default to contract size 1');
+
   // Market BUY with invalid SL above entry should fail
   const bad = desk.placeOrder({
     symbol: 'XAUUSD', side: 'BUY', orderType: 'MARKET', qty: 1,
@@ -175,7 +182,7 @@ function testTradeDeskExecution() {
   });
   assert.equal(bad.ok, false);
 
-  // Valid LIMIT BUY
+  // Valid LIMIT BUY — 2 lots = 200 oz
   const okOrd = desk.placeOrder({
     symbol: 'XAUUSD', side: 'BUY', orderType: 'LIMIT', qty: 2,
     entryPrice: 3660, sl: 3650, tp1: 3680, tp2: 3700,
@@ -184,22 +191,23 @@ function testTradeDeskExecution() {
   });
   assert.equal(okOrd.ok, true);
   assert.equal(okOrd.order.status, 'PENDING');
+  assert.equal(okOrd.order.contractSize, 100, 'Order must carry its instrument contract size');
 
   // Tick fills limit
   desk.onTick('XAUUSD', 3659.7, 3660.0, 3659.85, 1000);
   assert.equal(okOrd.order.status, 'OPEN');
 
-  // Tick hits TP1 (3680) -> closes 50% (+$20) and moves SL to entry (3660)
+  // Tick hits TP1 (3680) -> closes 50% = 1 lot = 100 oz * $20 = +$2000, SL -> entry (3660)
   desk.onTick('XAUUSD', 3680.1, 3680.4, 3680.25, 2000);
   assert.equal(okOrd.order.status, 'RUNNER');
   assert.equal(okOrd.order.remainingQty, 1);
   assert.equal(okOrd.order.sl, 3660);
-  assert.equal(desk.state.balance, 10020);
+  assert.equal(desk.state.balance, 12000, 'TP1 partial must use the 100 oz contract multiplier');
 
-  // Tick hits TP2 (3700) -> closes remaining 1 unit (+$40) -> total balance 10060
+  // Tick hits TP2 (3700) -> closes remaining 1 lot = 100 oz * $40 = +$4000 -> balance 16000
   desk.onTick('XAUUSD', 3700.2, 3700.5, 3700.35, 3000);
   assert.equal(okOrd.order.status, 'CLOSED_TP2');
-  assert.equal(desk.state.balance, 10060);
+  assert.equal(desk.state.balance, 16000, 'TP2 must use the 100 oz contract multiplier');
   console.log('✓ testTradeDeskExecution passed (Final Balance: $' + desk.state.balance + ')');
 }
 
@@ -409,6 +417,94 @@ function testAccuracyFixes() {
   console.log('✓ testAccuracyFixes passed (EMA warmup / runner@BE accounting / forming-bar drop)');
 }
 
+async function testChecklistHardening() {
+  // ── 1) Multiple-testing (Bonferroni) ───────────────────────────────────────
+  assert.equal(Stats.bonferroniP(0.04, 1), 0.04);
+  assert.ok(Math.abs(Stats.bonferroniP(0.04, 6) - 0.24) < 1e-9, 'Bonferroni must scale p by the number of hypotheses');
+  assert.equal(Stats.bonferroniP(0.5, 6), 1, 'Corrected p-value must be capped at 1');
+
+  const mkFull = pValue => ({
+    n: 60, wins: 40, winRate: 66.7, pValue,
+    ci95: { low: 52, high: 74, margin: 11 },
+    breakevenWr: 50, profitFactor: 2.0, expectancyR: 0.4, netR: 24,
+    maxDrawdownR: 5, maxLossStreak: 3, sqn: 2.1
+  });
+  const mkIs = { netR: 15 };
+  const mkOos = { n: 18, profitFactor: 1.8, expectancyR: 0.3, netR: 9 };
+
+  const single = Stats.evaluateReadiness(mkFull(0.04), mkIs, mkOos);
+  const multi = Stats.evaluateReadiness(mkFull(0.04), mkIs, mkOos, { mTests: 6 });
+  assert.equal(single.gates.find(g => g.id === 'stat_sig').passed, true, 'p=0.04 must pass a single uncorrected test');
+  assert.equal(multi.gates.find(g => g.id === 'stat_sig').passed, false, 'p=0.04 must FAIL after Bonferroni over 6 markets');
+  assert.equal(multi.mTests, 6);
+  assert.equal(multi.pValueCorr, 0.24);
+  assert.ok(multi.caveats.some(c => c.includes('Bonferroni')), 'Readiness must disclose the multiple-testing correction');
+  assert.ok(multi.caveats.some(c => c.includes('quasi-OOS')), 'Readiness must disclose OOS calibration leakage');
+  assert.ok(single.caveats.some(c => c.includes('quasi-OOS')), 'OOS leakage caveat must be present even for a single test');
+
+  // ── 2) Trade independence (Wilson CI / binomial assume i.i.d. trials) ──────
+  const mkT = (sig, end) => ({ side: 1, kind: 'C3', entry: 100, sl: 95, tp1: 110, tp2: 120, sigTime: sig, fillTime: sig, endTime: end, status: -1 });
+  const overlap = Stats.independenceDiagnostics([mkT(1000, 5000), mkT(2000, 6000)]);
+  assert.ok(overlap.overlapPct > 0 && overlap.maxConcurrent >= 2, 'Overlapping trades must be detected');
+  assert.equal(overlap.independent, false, 'Overlapping trades must break the independence assumption');
+  const disjoint = Stats.independenceDiagnostics([mkT(1000, 2000), mkT(3000, 4000)]);
+  assert.equal(disjoint.independent, true, 'Disjoint trades must be treated as independent');
+  assert.equal(disjoint.overlapPct, 0);
+
+  // ── 3) runAudit over 6 markets must apply m = 6 ────────────────────────────
+  const past = Date.now() - 41 * 300000;
+  const mkBars = () => Array.from({ length: 41 }, (_, i) => ({ t: past + i * 300000, tc: past + i * 300000 + 299999, o: 100, h: 101, l: 99, c: 100, v: 1 }));
+  const six = ['XAUUSD', 'PAXGUSDT', 'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT'].map(sym => ({
+    symbol: sym, label: sym, assetClass: 'crypto', tf: '5m', mintick: 0.01, digits: 2, bars: mkBars(), peers: []
+  }));
+  const audit6 = Stats.runAudit(six, {});
+  assert.equal(audit6.testedCount, 6, 'All 6 markets must be counted as separate hypotheses');
+  assert.equal(audit6.readiness.mTests, 6, 'Bonferroni m must equal the number of markets tested');
+  assert.ok(audit6.readiness.gates.find(g => g.id === 'stat_sig').target.includes('Bonferroni'));
+
+  // ── 4) Gold basis: XAU deep history is a PAXG/XAUT proxy, not broker price ─
+  const { MARKETS, CONTRACT_SPEC } = require('../feed-manager.js');
+  assert.equal(MARKETS.XAUUSD.contractSize, 100, 'XAUUSD must be sized as 1 lot = 100 oz');
+  assert.equal(MARKETS.PAXGUSDT.contractSize, 1, 'PAXG must be sized as 1 token ≈ 1 oz');
+  assert.equal(MARKETS.BTCUSDT.contractSize, 1);
+  assert.ok(MARKETS.XAUUSD.contractLabel.includes('100 oz'));
+  assert.ok(CONTRACT_SPEC.XAUUSD.contractSize === 100);
+
+  const fm = new (require('../feed-manager.js').LiveFeedManager)({});
+  fm.fetchBinanceCandlesDirect = async (sym) => {
+    if (sym === 'EURUSDT') return [{ t: 1, tc: 2, o: 1.1, h: 1.11, l: 1.09, c: 1.1, v: 1 }];
+    const px = sym === 'PAXGUSDT' ? 3600 : 3605;
+    return [{ t: 1, tc: 2, o: px, h: px + 10, l: px - 10, c: px, v: 1 }];
+  };
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ json: async () => ({ price: 3660 }) });
+  let proxy;
+  try {
+    proxy = await fm._buildXauStaticBundle('5m', 10, 'test-proxy');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  assert.equal(proxy.isProxy, true, 'Browser XAU deep history must be flagged as a proxy');
+  assert.ok(proxy.basisNote && proxy.basisNote.includes('PAXG'), 'Proxy bundle must carry an explicit basis warning');
+  assert.ok(proxy.basisNote.includes('MT5'), 'Basis warning must state the prices are not broker prices');
+  assert.equal(proxy.basisPaxgUsd, 60, 'Spot-vs-PAXG basis must be reported');
+  assert.equal(proxy.basisXautUsd, 55, 'Spot-vs-XAUT basis must be reported');
+  assert.ok(proxy.bars[0].c > 3600 && proxy.bars[0].c < 3700, 'Proxy bars must be scaled toward spot');
+  assert.ok(proxy.bars[0].c !== 3600, 'Scale factor must actually be applied');
+
+  // ── 5) UI labels must not claim 21 days for gold and must disclose limits ──
+  const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.ok(!html.includes('(~6.000 bar / ~21 hari)'), 'TF label must distinguish crypto (24/7) from gold (weekend closure)');
+  assert.ok(html.includes('kripto ~21 hari / emas ~30 hari'));
+  assert.ok(html.includes('emas ~88 hari'), 'Gold 15m span must reflect weekend closure');
+  assert.ok(html.includes('id="auditCaveats"'), 'Audit panel must have a caveats container');
+  assert.ok(html.includes('quasi-OOS'), 'Audit panel must disclose OOS calibration leakage');
+  assert.ok(html.includes('Bonferroni'), 'Audit panel must disclose multiple-testing correction');
+  assert.ok(html.includes('id="qtyContractHint"'), 'Ticket must show the per-instrument contract size');
+
+  console.log('✓ testChecklistHardening passed (Bonferroni m=6 / independence / gold basis / labels)');
+}
+
 testTimeframeAndBuckets();
 testLastBarConfirmationAndFeedGuards();
 testSyntheticBullishPo3AndOrderLifecycle();
@@ -418,4 +514,5 @@ testStatisticalAuditAndReadiness();
 testSpikeAndNewsGuardAndSetupQuality();
 testMacroSentimentAndCorrelations();
 testAccuracyFixes();
+await testChecklistHardening();
 console.log('ALL TESTS PASSED');

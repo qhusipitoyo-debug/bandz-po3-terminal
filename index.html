@@ -329,7 +329,8 @@
                   <button class="pick-btn" data-risk="2">2%</button>
                 </span>
               </label>
-              <input id="inQty" type="number" step="any" value="1" class="ctrl-input mono">
+              <input id="inQty" type="number" step="any" value="0.1" class="ctrl-input mono">
+              <small id="qtyContractHint" style="display:block; margin-top:4px; font-size:10px; color:var(--muted); line-height:1.35;"></small>
             </div>
             <div class="field-wrap">
               <label><span>Harga Entry</span> <button class="pick-btn" data-pick="entry">🎯 Pick Chart</button></label>
@@ -447,6 +448,9 @@
           <div class="eyebrow">Validasi Kuantitatif (Holdout Kronologis 70% In-Sample / 30% Out-of-Sample)</div>
           <h3>📊 Uji Statistik Winrate &amp; Kelayakan Real Trading</h3>
           <p>Menguji performa historis mendalam (hingga 6.000 bar/aset) dengan 95% Wilson Confidence Interval, Binomial p-value vs Breakeven, Drawdown, dan konsistensi OOS.</p>
+          <p style="margin-top:6px; font-size:11px; color:var(--amber); line-height:1.5;">
+            ⚠️ <b>Catatan metode:</b> (1) ~6.000 bar 5m ≈ 21 hari <b>hanya berlaku untuk kripto 24/7</b> — emas tutup akhir pekan, jadi durasi kalendarnya jauh lebih panjang. (2) Parameter sudah dikalibrasi pada data yang menutupi holdout 30%, sehingga OOS di sini bersifat <b>quasi-OOS</b>, bukan sampel independen murni. (3) Uji 6 market sekaligus memakai <b>koreksi Bonferroni</b> (α efektif = 0.05/6). (4) Wilson CI &amp; p-value binomial mengasumsikan trade independen — trade yang tumpang tindih membuat interval terlalu optimis.
+          </p>
         </div>
         <div class="control-group">
           <select id="auditScope" class="ctrl-select">
@@ -454,9 +458,9 @@
             <option value="active">Market Chart Aktif Saja</option>
           </select>
           <select id="auditTf" class="ctrl-select">
-            <option value="5m">TF 5m (~6.000 bar / ~21 hari)</option>
-            <option value="15m" selected>TF 15m (~6.000 bar / ~62 hari)</option>
-            <option value="1h">TF 1H (~3.000 bar / ~125 hari)</option>
+            <option value="5m">TF 5m · ~6.000 bar (kripto ~21 hari / emas ~30 hari)</option>
+            <option value="15m" selected>TF 15m · ~6.000 bar (kripto ~62 hari / emas ~88 hari)</option>
+            <option value="1h">TF 1H · ~3.000 bar (kripto ~125 hari / emas ~176 hari)</option>
           </select>
           <label class="pine-toggle" title="Potong biaya spread/komisi realistis sebesar -0.05R per trade">
             <input type="checkbox" id="auditStressFee" checked> Stress Test Fee (-0.05R)
@@ -481,6 +485,7 @@
           <h4 style="font:800 13.5px Manrope; color:var(--aqua); margin:0 0 8px;">✅ 6 Gate Kelayakan Modal Riil (Real Trading Checklist)</h4>
           <div id="auditGatesList" class="audit-gates-list"></div>
           <div id="auditRecommendations" style="margin-top:10px; font-size:11.5px; color:var(--amber); line-height:1.5;"></div>
+          <div id="auditCaveats" style="margin-top:10px; font-size:11px; color:var(--muted); line-height:1.55;"></div>
         </div>
         <div>
           <h4 style="font:800 13.5px Manrope; color:var(--aqua); margin:0 0 8px;">📈 Kurva Ekuitas Kumulatif (R-Multiple · 70% IS | 30% OOS)</h4>

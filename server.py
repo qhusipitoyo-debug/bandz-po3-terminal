@@ -455,6 +455,11 @@ def fetch_po3_bundle(symbol: str, interval: str = "5m", limit: int = 720):
             "interval": interval,
             "source": source_name,
             "basisOffset": basis,
+            "basisNote": (
+                "XAUUSD = harga spot XAU (Gold-API) yang disesuaikan ke bar COMEX GC=F "
+                "(basis spot↔futures sudah dikurangi, lihat basisOffset). Tetap berbeda "
+                "dari quote broker MT5 Anda (spread, komisi, dan jam feed broker)."
+            ),
             "bars": gc_bars,
             "peers": [
                 {"name": "SI1!", "logo": "si", "invert": False, "bars": si_bars},

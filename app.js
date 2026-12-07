@@ -232,7 +232,9 @@
     $('#inSl').value = '';
     $('#inTp1').value = '';
     $('#inTp2').value = '';
-    $('#inQty').value = symbol === 'XAUUSD' || symbol === 'PAXGUSDT' ? '1' : symbol === 'BTCUSDT' ? '0.05' : symbol === 'ETHUSDT' ? '0.5' : '10';
+    // Qty = satuan kontrak instrumen (XAUUSD: lot, 1 lot = 100 oz; kripto: unit koin)
+    $('#inQty').value = symbol === 'XAUUSD' ? '0.1' : symbol === 'PAXGUSDT' ? '1' : symbol === 'BTCUSDT' ? '0.05' : symbol === 'ETHUSDT' ? '0.5' : '10';
+    updateQtyContractHint();
     updateTicketLiveQuote();
     updateRrrPreview();
 
@@ -461,6 +463,15 @@
     if (eqEl) eqEl.textContent = `Equity: $${sum.equity.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   }
 
+  function updateQtyContractHint() {
+    const el = $('#qtyContractHint');
+    if (!el) return;
+    const sp = marketSpec();
+    const cs = Number(sp.contractSize) > 0 ? Number(sp.contractSize) : 1;
+    const unit = sp.qtyUnit || 'unit';
+    el.textContent = `${sp.contractLabel || `1 ${unit} = ${cs} base`} · 1.00 harga = $${cs.toLocaleString('en-US')} per ${unit}`;
+  }
+
   function updateRrrPreview() {
     const { mid } = getCurrentBidAsk();
     const entry = APP.orderType === 'MARKET' ? mid : parseFloat($('#inEntry').value);
@@ -468,16 +479,18 @@
     const tp1 = parseFloat($('#inTp1').value);
     const tp2 = parseFloat($('#inTp2').value);
     const qty = parseFloat($('#inQty').value) || 0;
+    const sp = marketSpec();
+    const cs = Number(sp.contractSize) > 0 ? Number(sp.contractSize) : 1;
     const target = Number.isFinite(tp2) ? tp2 : tp1;
 
     let riskUsd = '–', rrrStr = '–', tgtUsd = '–';
     if (Number.isFinite(entry) && Number.isFinite(sl) && Math.abs(entry - sl) > 0) {
       const rDist = Math.abs(entry - sl);
-      riskUsd = `$${(rDist * qty).toFixed(2)}`;
+      riskUsd = `$${(rDist * qty * cs).toFixed(2)}`;
       if (Number.isFinite(target) && Math.abs(target - entry) > 0) {
         const tDist = Math.abs(target - entry);
         rrrStr = `1 : ${(tDist / rDist).toFixed(2)}`;
-        tgtUsd = `$${(tDist * qty).toFixed(2)}`;
+        tgtUsd = `$${(tDist * qty * cs).toFixed(2)}`;
       }
     }
     $('#rrrPreview').innerHTML = `<span>Risk: <b style="color:var(--red);">${riskUsd}</b></span><span>RRR: <b style="color:var(--aqua);">${rrrStr}</b></span><span>Target: <b style="color:var(--green);">${tgtUsd}</b></span>`;
@@ -1058,6 +1071,8 @@
           tf,
           mintick: sp.mintick,
           digits: sp.digits,
+          source: bnd.source || '',
+          basisNote: bnd.basisNote || '',
           bars: bnd.bars,
           peers: bnd.peers || []
         };
@@ -1115,7 +1130,7 @@
     vBadge.textContent = `${readiness.badge} (${readiness.passedCount}/${readiness.totalGates} Gates)`;
     vBadge.className = `badge-pill ${readiness.status === 'READY' ? 'buy' : readiness.status === 'CONDITIONAL' ? 'accent' : 'sell'}`;
     $('#auditVerdictSummary').textContent = readiness.summary;
-    $('#auditMetaInfo').innerHTML = `TF: <b>${esc(audit.tf.toUpperCase())}</b> · <b>${audit.totalBars.toLocaleString('en-US')}</b> Bars · <b>${esc(audit.preset || '')}</b><br>Trend: <b>${esc(audit.trendFilter || 'Off')}</b> · Entry: <b>${esc(audit.entryMode)}</b> · Fee: <b>-${audit.feeR}R</b>`;
+    $('#auditMetaInfo').innerHTML = `TF: <b>${esc(audit.tf.toUpperCase())}</b> · <b>${audit.totalBars.toLocaleString('en-US')}</b> Bars · <b>${esc(audit.preset || '')}</b><br>Trend: <b>${esc(audit.trendFilter || 'Off')}</b> · Entry: <b>${esc(audit.entryMode)}</b> · Fee: <b>-${audit.feeR}R</b> · Uji: <b>${audit.testedCount || 1} market</b> (Bonferroni m=${readiness.mTests})`;
 
     const kpis = [
       {
@@ -1137,10 +1152,10 @@
         col: outSample.netR > 0 && full.netR > 0 ? 'var(--green)' : 'var(--red)'
       },
       {
-        label: 'Uji Signifikansi (Binomial)',
-        val: `p = ${full.pValue.toFixed(4)}`,
-        sub: `Breakeven WR: ${full.breakevenWr}% · SQN: ${full.sqn}`,
-        col: full.pValue < 0.05 ? 'var(--green)' : 'var(--amber)'
+        label: readiness.mTests > 1 ? `Signifikansi (Binomial · Bonferroni m=${readiness.mTests})` : 'Uji Signifikansi (Binomial)',
+        val: `p = ${full.pValue.toFixed(4)}${readiness.mTests > 1 ? ` → ${Number(readiness.pValueCorr).toFixed(4)}` : ''}`,
+        sub: `α efektif ${(readiness.alpha / readiness.mTests).toFixed(4)} · Breakeven WR: ${full.breakevenWr}% · SQN: ${full.sqn}`,
+        col: Number(readiness.pValueCorr) < readiness.alpha ? 'var(--green)' : 'var(--amber)'
       },
       {
         label: 'Max Drawdown & Streak',
@@ -1177,6 +1192,15 @@
     $('#auditRecommendations').innerHTML = readiness.recommendations.length
       ? `<b>Rekomendasi Kalibrasi:</b><ul style="margin:4px 0 0 18px; padding:0;">${readiness.recommendations.map(r => `<li>${esc(r)}</li>`).join('')}</ul>`
       : '<span style="color:var(--green);">✓ Semua parameter lulus uji kesiapan statistik. Tetap disiplin manajemen risiko 0.5%–1% per posisi saat live trading.</span>';
+
+    const caveats = [...(readiness.caveats || [])];
+    (audit.basisNotes || []).forEach(n => { if (n && !caveats.includes(n)) caveats.push(`Basis feed: ${n}`); });
+    if (audit.independence && !audit.independence.independent) {
+      caveats.push(`Independensi trade: ${audit.independence.overlapPct}% trade beririsan, peak ${audit.independence.maxConcurrent} posisi bersamaan — Wilson CI/p-value terlalu optimis.`);
+    }
+    $('#auditCaveats').innerHTML = caveats.length
+      ? `<b>⚠️ Batasan metode &amp; data:</b><ul style="margin:4px 0 0 18px; padding:0;">${caveats.map(c => `<li>${esc(c)}</li>`).join('')}</ul>`
+      : '';
 
     $('#auditEquityWrap').innerHTML = renderEquitySvg(full.equityCurve, inSample.n);
 
@@ -1235,7 +1259,7 @@
       <h4 style="font:800 13.5px Manrope; color:var(--aqua); margin:0 0 8px;">🔬 Perbandingan Skenario Kalibrasi (${esc(tf.toUpperCase())} · Fee -${feeR}R)</h4>
       <table class="data-table mono">
         <thead>
-          <tr><th>Skenario Kalibrasi</th><th>n</th><th>Win Rate (95% CI)</th><th>PF Full</th><th>PF OOS</th><th>Net R</th><th>OOS Net R</th><th>p-value</th><th>Status</th><th>Aksi</th></tr>
+          <tr><th>Skenario Kalibrasi</th><th>n</th><th>Win Rate (95% CI)</th><th>PF Full</th><th>PF OOS</th><th>Net R</th><th>OOS Net R</th><th>p-value (koreksi ×${rows[0] ? rows[0].mScenarios : 1})</th><th>Status</th><th>Aksi</th></tr>
         </thead>
         <tbody>
           ${rows.map((r, idx) => `
@@ -1247,13 +1271,16 @@
               <td style="color:${r.pfOos >= 1.25 ? 'var(--green)' : r.pfOos >= 1 ? 'var(--amber)' : 'var(--red)'};">${r.pfOos.toFixed(2)}</td>
               <td style="color:${r.netR >= 0 ? 'var(--green)' : 'var(--red)'};">${r.netR >= 0 ? '+' : ''}${r.netR.toFixed(2)}R</td>
               <td style="color:${r.oosNetR >= 0 ? 'var(--green)' : 'var(--red)'};">${r.oosNetR >= 0 ? '+' : ''}${r.oosNetR.toFixed(2)}R</td>
-              <td>${r.pValue.toFixed(3)}</td>
+              <td>${r.pValue.toFixed(4)} <small style="color:var(--muted);">→ ${Number(r.pValueCorr).toFixed(4)}</small></td>
               <td><span class="badge-pill ${r.status === 'READY' ? 'buy' : r.status === 'CONDITIONAL' ? 'accent' : 'sell'}">${esc(r.status)}</span></td>
               <td><button class="btn-action" data-apply-calib="${idx}">Terapkan</button></td>
             </tr>
           `).join('')}
         </tbody>
       </table>
+      <p style="margin:8px 0 0; font-size:11px; color:var(--amber); line-height:1.5;">
+        ⚠️ Memilih skenario terbaik dari ${rows[0] ? rows[0].mScenarios : 6} varian pada data yang sama adalah multiple testing. Kolom kedua adalah p-value yang sudah dikoreksi Bonferroni (p × ${rows[0] ? rows[0].mScenarios : 6}); hanya koreksilah yang boleh dipakai sebagai bukti signifikansi. Selain itu holdout 30% berbagi data dengan kalibrasi parameter (quasi-OOS).
+      </p>
     `;
 
     wrap.querySelectorAll('[data-apply-calib]').forEach(btn => {
@@ -1428,7 +1455,11 @@
         }
         const eq = desk.getSummary().equity;
         const riskUsd = eq * (pct / 100);
-        const qty = riskUsd / Math.abs(entry - sl);
+        // Qty dinyatakan dalam satuan kontrak: 1 lot XAU = 100 oz, jadi jarak SL 1.0
+        // butuh 100 USD risiko per lot. Tanpa ini risiko XAU meleset 100x dari target %.
+        const sp = marketSpec();
+        const cs = Number(sp.contractSize) > 0 ? Number(sp.contractSize) : 1;
+        const qty = riskUsd / (Math.abs(entry - sl) * cs);
         $('#inQty').value = qty >= 1 ? qty.toFixed(2) : qty.toFixed(4);
         updateRrrPreview();
       });
@@ -1505,6 +1536,8 @@
     });
     bindEvents();
     renderWalletAndDesk();
+    updateQtyContractHint();
+    updateRrrPreview();
     updateClock();
     setInterval(tickCountdowns, 1000);
 

@@ -94,6 +94,29 @@
     }
   };
 
+  /**
+   * Ukuran kontrak per instrumen — titik rawan "satu ukuran untuk semua instrumen".
+   * qty di ticket selalu dinyatakan dalam satuan `qtyUnit`; nilai PnL/risiko per 1.0
+   * pergerakan harga = contractSize.
+   *   XAUUSD  : 1 lot = 100 oz (kontrak standar MT5/COMEX) -> $100 per $1.00 emas
+   *   PAXGUSDT: 1 token PAXG ≈ 1 oz emas                   -> $1 per $1.00
+   *   Kripto  : 1 unit koin                                -> $1 per $1.00
+   */
+  const CONTRACT_SPEC = {
+    XAUUSD: { contractSize: 100, qtyUnit: 'lot', label: '1 lot = 100 oz emas' },
+    PAXGUSDT: { contractSize: 1, qtyUnit: 'token', label: '1 PAXG ≈ 1 oz emas' },
+    BTCUSDT: { contractSize: 1, qtyUnit: 'unit', label: '1 BTC' },
+    ETHUSDT: { contractSize: 1, qtyUnit: 'unit', label: '1 ETH' },
+    SOLUSDT: { contractSize: 1, qtyUnit: 'unit', label: '1 SOL' },
+    XRPUSDT: { contractSize: 1, qtyUnit: 'unit', label: '1 XRP' }
+  };
+  for (const k of Object.keys(MARKETS)) {
+    const spec = CONTRACT_SPEC[k] || { contractSize: 1, qtyUnit: 'unit', label: '1 unit' };
+    MARKETS[k].contractSize = spec.contractSize;
+    MARKETS[k].qtyUnit = spec.qtyUnit;
+    MARKETS[k].contractLabel = spec.label;
+  }
+
   const TF_TO_BINANCE = {
     '1m': '1m',
     '3m': '3m',
@@ -405,11 +428,21 @@
         this.fetchBinanceCandlesDirect('EURUSDT', tf, limit).catch(() => []),
         fetch(`${GOLD_API}/XAU`, { cache: 'no-store' }).then(r => r.json()).catch(() => null)
       ]);
+      // Both PAXG and XAUT trade at their own basis vs XAU spot. Average the two scale
+      // factors so one token's premium/discount cannot shift the whole price series.
+      const spotPx = xauSpotRes && Number.isFinite(Number(xauSpotRes.price)) ? Number(xauSpotRes.price) : NaN;
+      const lastPaxg = paxgBars.length ? paxgBars[paxgBars.length - 1].c : NaN;
+      const lastXaut = xautBars.length ? xautBars[xautBars.length - 1].c : NaN;
+      const ratios = [];
+      if (Number.isFinite(spotPx) && Number.isFinite(lastPaxg) && lastPaxg > 0) ratios.push(spotPx / lastPaxg);
+      if (Number.isFinite(spotPx) && Number.isFinite(lastXaut) && lastXaut > 0) ratios.push(spotPx / lastXaut);
       let ratio = 1;
-      if (xauSpotRes && Number.isFinite(Number(xauSpotRes.price)) && paxgBars.length) {
-        const candRatio = Number(xauSpotRes.price) / paxgBars[paxgBars.length - 1].c;
-        if (candRatio > 0.95 && candRatio < 1.05) ratio = candRatio;
+      if (ratios.length) {
+        const mean = ratios.reduce((a, b) => a + b, 0) / ratios.length;
+        if (mean > 0.95 && mean < 1.05) ratio = mean;
       }
+      const basisPaxgUsd = Number.isFinite(spotPx) && Number.isFinite(lastPaxg) ? Math.round((spotPx - lastPaxg) * 100) / 100 : NaN;
+      const basisXautUsd = Number.isFinite(spotPx) && Number.isFinite(lastXaut) ? Math.round((spotPx - lastXaut) * 100) / 100 : NaN;
       const scaleBars = arr => arr.map(b => ({
         ...b,
         o: Math.round(b.o * ratio * 100) / 100,
@@ -425,7 +458,12 @@
         symbol: 'XAUUSD',
         interval: tf,
         source: sourceLabel,
+        isProxy: true,
         staticRatio: ratio,
+        basisSource: 'PAXG/USDT + XAUTUSDT (24/7) → Gold-API XAU spot',
+        basisPaxgUsd,
+        basisXautUsd,
+        basisNote: 'Riwayat XAUUSD mode browser/GitHub Pages dibangun dari PAXG/USDT & XAUT (24/7) yang diskalakan ke spot XAU. Basis token→spot (lihat basisPaxgUsd/basisXautUsd) dan spread-nya BERBEDA dari XAU spot/COMEX maupun harga broker MT5 — jangan anggap level entry/SL historis ini sebagai harga broker. Quote & eksekusi live tetap memakai XAUUSD (Gold-API / Yahoo GC=F).',
         lastEurBars: eurBars,
         bars: xauBars,
         peers: [
@@ -1056,6 +1094,7 @@
 
   const exported = {
     MARKETS,
+    CONTRACT_SPEC,
     TF_TO_SEC,
     LiveFeedManager
   };
@@ -1063,4 +1102,6 @@
     module.exports = exported;
   }
   root.BandzFeedManager = exported;
+  // Single source of truth for position sizing (contract size per instrument)
+  root.BandzInstrumentSpec = MARKETS;
 }(typeof self !== 'undefined' ? self : globalThis));

@@ -3,6 +3,12 @@
  * Performs Chronological Holdout (70% In-Sample / 30% Out-of-Sample) validation,
  * Wilson 95% Confidence Intervals, Exact Binomial p-value vs Breakeven Win Rate,
  * Van Tharp SQN, Drawdown / Loss Streak analysis, and Multi-Calibration comparison.
+ *
+ * Statistical honesty guards added for the "titik rawan" audit:
+ *  - bonferroniP(): multiple-testing correction (6 markets / 6 calibration variants)
+ *  - independenceDiagnostics(): flags overlapping trades that break the Wilson CI and
+ *    binomial p-value independence assumption
+ *  - readiness.caveats[]: discloses OOS calibration leakage and feed basis limits
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
@@ -65,6 +71,55 @@
       sum += term;
     }
     return Math.min(1.0, Math.max(0.0, sum));
+  }
+
+  /**
+   * Bonferroni correction for multiple hypothesis testing.
+   * When the same engine is fired at m markets / m calibration variants and the best
+   * result is reported, the family-wise error rate inflates to ~m*alpha. The corrected
+   * p-value is min(1, p*m) and the effective alpha becomes alpha/m.
+   */
+  function bonferroniP(pValue, mTests) {
+    const m = Number.isFinite(mTests) && mTests > 1 ? Math.floor(mTests) : 1;
+    if (!Number.isFinite(pValue)) return 1.0;
+    return Math.min(1.0, Math.max(0.0, pValue * m));
+  }
+
+  /**
+   * Trade-independence diagnostics. The Wilson CI and the exact binomial p-value both
+   * assume independent Bernoulli trials. Concurrent/overlapping trades on the same
+   * instrument share the same price path, so they are correlated -> the CI is optimistic.
+   * Returns the share of trades that overlap another trade's holding window plus the
+   * peak number of positions held at the same time.
+   */
+  function independenceDiagnostics(trades) {
+    const list = (trades || []).filter(t => Number.isFinite(t.sigTime));
+    const n = list.length;
+    if (n < 2) return { n, overlapPct: 0, maxConcurrent: n, independent: true };
+    const spans = list.map(t => {
+      const start = Number.isFinite(t.fillTime) ? t.fillTime : t.sigTime;
+      const end = Number.isFinite(t.endTime) && t.endTime > start ? t.endTime
+        : (Number.isFinite(t.sigTime) ? t.sigTime : start);
+      return [start, end];
+    }).sort((a, b) => a[0] - b[0]);
+
+    let overlapping = 0;
+    let maxConcurrent = 1;
+    let curEnd = -Infinity;
+    for (const [s, e] of spans) {
+      if (s < curEnd) overlapping += 1;
+      if (e > curEnd) curEnd = e;
+    }
+
+    // Peak simultaneous open positions (event sweep, O(n log n))
+    const events = [];
+    for (const [s, e] of spans) { events.push([s, 1]); events.push([e + 1, -1]); }
+    events.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let live = 0;
+    for (const [, d] of events) { live += d; if (live > maxConcurrent) maxConcurrent = live; }
+
+    const overlapPct = round((overlapping / n) * 100, 1);
+    return { n, overlapPct, maxConcurrent, independent: overlapPct <= 5 };
   }
 
   function tradeOutcomeR(trade, partialPct = 50, feeR = 0) {
@@ -197,7 +252,16 @@
     };
   }
 
-  function evaluateReadiness(full, inSample, outSample) {
+  function evaluateReadiness(full, inSample, outSample, opts = {}) {
+    // Multiple-testing correction: if the same engine was fired at m markets (or m
+    // calibration variants) and the best result is reported, the family-wise error rate
+    // inflates. Bonferroni keeps the gate honest by testing at alpha/m per hypothesis.
+    const mTests = Number.isFinite(opts.mTests) && opts.mTests > 1 ? Math.floor(opts.mTests) : 1;
+    const alpha = Number.isFinite(opts.alpha) && opts.alpha > 0 ? opts.alpha : 0.05;
+    const pCorr = bonferroniP(full.pValue, mTests);
+    const alphaEff = alpha / mTests;
+    const indep = opts.independence || null;
+
     const gates = [
       {
         id: 'sample',
@@ -226,9 +290,11 @@
       {
         id: 'stat_sig',
         name: 'Signifikansi Statistik vs Kebetulan',
-        target: 'p < 0.05 & 95% CI Low > Breakeven WR',
-        actual: `p=${full.pValue.toFixed(3)} · CI Low ${full.ci95.low}% vs BE ${full.breakevenWr}%`,
-        passed: full.n >= 20 && full.pValue < 0.05 && full.ci95.low > full.breakevenWr,
+        target: mTests > 1
+          ? `p < ${alphaEff.toFixed(4)} (Bonferroni, m=${mTests}) & 95% CI Low > Breakeven WR`
+          : `p < ${alpha} & 95% CI Low > Breakeven WR`,
+        actual: `p=${full.pValue.toFixed(4)}${mTests > 1 ? ` → p·m=${pCorr.toFixed(4)}` : ''} · CI Low ${full.ci95.low}% vs BE ${full.breakevenWr}%`,
+        passed: full.n >= 20 && pCorr < alpha && full.ci95.low > full.breakevenWr,
         critical: false
       },
       {
@@ -248,6 +314,23 @@
         critical: false
       }
     ];
+
+    // Honest methodological disclosures (not gates: they describe limits of the evidence,
+    // not properties of the strategy itself).
+    const caveats = [];
+    if (mTests > 1) {
+      caveats.push(`Multiple-testing: ${mTests} hipotesis diuji pada data yang sama, jadi ambang efektif α = ${alphaEff.toFixed(4)} (Bonferroni). p mentah ${full.pValue.toFixed(4)} → p koreksi ${pCorr.toFixed(4)}.`);
+    }
+    if (opts.calibratedOnSameData !== false) {
+      caveats.push('OOS leakage: parameter (preset/filter) sudah dikalibrasi pada rentang data yang menutupi holdout 30%, sehingga split ini bukan sampel independen murni (quasi-OOS). Perlakukan sebagai bukti awal, bukan bukti final.');
+    }
+    if (indep) {
+      if (!indep.independent) {
+        caveats.push(`Asumsi independensi trade terpenuhi: ${indep.overlapPct}% trade saling tumpang tindih (peak ${indep.maxConcurrent} posisi bersamaan) → Wilson CI & p-value binomial cenderung terlalu optimis.`);
+      }
+    } else if (full.n > 1) {
+      caveats.push('Wilson CI & p-value binomial mengasumsikan trade independen; trade yang beririsan waktu/market membuat interval lebih sempit dari kenyataan.');
+    }
 
     const passedCount = gates.filter(g => g.passed).length;
     let status = 'NOT_READY';
@@ -276,7 +359,10 @@
     if (!gates[3].passed && full.n > 0) recommendations.push(`Win rate (${full.winRate}%) masih terlalu dekat dengan batas breakeven (${full.breakevenWr}%) sehingga batas bawah 95% CI (${full.ci95.low}%) belum aman.`);
     if (!gates[5].passed && full.n > 0) recommendations.push(`Drawdown (-${full.maxDrawdownR}R) atau beruntun rugi (${full.maxLossStreak}x) masih tinggi — turunkan risiko per trade ke 0.5%.`);
 
-    return { status, badge, summary, passedCount, totalGates: gates.length, gates, recommendations };
+    return {
+      status, badge, summary, passedCount, totalGates: gates.length, gates, recommendations,
+      caveats, mTests, alpha, pValueCorr: round(pCorr, 4)
+    };
   }
 
   function runAudit(datasets, settings, opts = {}) {
@@ -286,7 +372,9 @@
 
     const allClosed = [];
     const bySymbol = [];
+    const basisNotes = [];
     let totalBars = 0;
+    let testedCount = 0;
 
     for (const ds of datasets) {
       if (!ds || !Array.isArray(ds.bars) || ds.bars.length < 30) continue;
@@ -298,6 +386,8 @@
       }
       if (bars.length < 30) continue;
       totalBars += bars.length;
+      testedCount += 1;
+      if (ds.basisNote && !basisNotes.includes(ds.basisNote)) basisNotes.push(ds.basisNote);
       const res = Engine.analyze({
         bars,
         peers: ds.peers || [],
@@ -333,11 +423,22 @@
     const full = computeTradeMetrics(allClosed, partialPct, feeR);
     const inSample = computeTradeMetrics(isTrades, partialPct, feeR);
     const outSample = computeTradeMetrics(oosTrades, partialPct, feeR);
-    const readiness = evaluateReadiness(full, inSample, outSample);
+
+    // Independence check: Wilson CI / binomial p-value assume independent trials.
+    const independence = independenceDiagnostics(allClosed);
+    // Multiple-testing: one pooled hypothesis per market tested in this run.
+    const mTests = Number.isFinite(opts.mTests) ? opts.mTests : Math.max(1, testedCount);
+    const readiness = evaluateReadiness(full, inSample, outSample, {
+      mTests,
+      alpha: opts.alpha,
+      independence,
+      calibratedOnSameData: opts.calibratedOnSameData
+    });
 
     return {
       tf: (datasets[0] && datasets[0].tf) || '5m',
       totalBars,
+      testedCount,
       feeR,
       strictness: cfg.poSpotStrict,
       entryMode: cfg.poOrdEntryMode,
@@ -347,6 +448,8 @@
       inSample,
       outSample,
       bySymbol,
+      independence,
+      basisNotes,
       readiness
     };
   }
@@ -380,6 +483,9 @@
       }
     ];
 
+    // Selecting the best of N calibration variants on the same data inflates the
+    // false-positive rate: correct the reported p-value for that selection too.
+    const mScen = scenarios.length;
     return scenarios.map(sc => {
       const merged = { ...baseSettings, ...sc.patch };
       const audit = runAudit(datasets, merged, opts);
@@ -397,6 +503,8 @@
         expR: audit.full.expectancyR,
         maxDd: audit.full.maxDrawdownR,
         pValue: audit.full.pValue,
+        pValueCorr: bonferroniP(audit.full.pValue, mScen),
+        mScenarios: mScen,
         status: audit.readiness.status,
         badge: audit.readiness.badge
       };
@@ -406,6 +514,9 @@
   return {
     wilsonCi95,
     binomialUpperTailPValue,
+    bonferroniP,
+    independenceDiagnostics,
+    tradeOutcomeR,
     computeTradeMetrics,
     evaluateReadiness,
     runAudit,

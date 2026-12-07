@@ -14,6 +14,30 @@
 
   const STORAGE_KEY = 'bandz_po3_trade_desk_v1';
 
+  // Per-instrument contract size: PnL per 1.0 price move for 1 qty unit.
+  // XAUUSD is quoted in lots where 1 lot = 100 oz (MT5/COMEX standard), crypto is 1 unit = 1 coin.
+  const FALLBACK_CONTRACT_SIZE = {
+    XAUUSD: 100, PAXGUSDT: 1, BTCUSDT: 1, ETHUSDT: 1, SOLUSDT: 1, XRPUSDT: 1
+  };
+
+  const GLOBAL_SCOPE = typeof self !== 'undefined' ? self
+    : (typeof globalThis !== 'undefined' ? globalThis : null);
+
+  function contractSizeFor(symbol) {
+    // Prefer the shared instrument registry published by feed-manager.js so sizing has a
+    // single source of truth; fall back to the built-in map when the desk runs standalone.
+    let spec = null;
+    try {
+      const reg = GLOBAL_SCOPE && (GLOBAL_SCOPE.BandzInstrumentSpec
+        || (GLOBAL_SCOPE.BandzFeedManager && GLOBAL_SCOPE.BandzFeedManager.MARKETS));
+      spec = reg ? reg[symbol] : null;
+    } catch (_) { spec = null; }
+    const cs = Number(spec && spec.contractSize);
+    if (Number.isFinite(cs) && cs > 0) return cs;
+    const fb = FALLBACK_CONTRACT_SIZE[symbol];
+    return Number.isFinite(fb) && fb > 0 ? fb : 1;
+  }
+
   class TradeDesk {
     constructor(opts = {}) {
       this.onUpdate = opts.onUpdate || (() => {});
@@ -105,6 +129,7 @@
       }
 
       const now = Date.now();
+      const contractSize = contractSizeFor(symbol);
       const order = {
         id: `ORD-${String(this.state.nextId++).padStart(4, '0')}`,
         symbol,
@@ -112,6 +137,7 @@
         orderType: cleanType,
         qty: size,
         remainingQty: size,
+        contractSize,
         entry,
         sl: slVal,
         initialSl: slVal,
@@ -182,11 +208,13 @@
           const exitMark = isBuy ? b : a;
           o.lastMark = exitMark;
           const dir = isBuy ? 1 : -1;
-          o.unrealizedPnl = (exitMark - o.entry) * dir * o.remainingQty;
+          // Contract multiplier: 1 lot XAU = 100 oz, crypto 1 unit = 1 coin
+          const cs = Number(o.contractSize) > 0 ? Number(o.contractSize) : contractSizeFor(o.symbol);
+          o.unrealizedPnl = (exitMark - o.entry) * dir * o.remainingQty * cs;
 
           // Check SL
           if (o.sl !== null && (isBuy ? exitMark <= o.sl : exitMark >= o.sl)) {
-            const pnl = (o.sl - o.entry) * dir * o.remainingQty;
+            const pnl = (o.sl - o.entry) * dir * o.remainingQty * cs;
             o.realizedPnl += pnl;
             this.state.balance += pnl;
             o.unrealizedPnl = 0;
@@ -208,7 +236,7 @@
 
           // Check TP2
           if (o.tp2 !== null && (isBuy ? exitMark >= o.tp2 : exitMark <= o.tp2)) {
-            const pnl = (o.tp2 - o.entry) * dir * o.remainingQty;
+            const pnl = (o.tp2 - o.entry) * dir * o.remainingQty * cs;
             o.realizedPnl += pnl;
             this.state.balance += pnl;
             o.unrealizedPnl = 0;
@@ -232,7 +260,7 @@
           if (o.status === 'OPEN' && o.tp1 !== null && (isBuy ? exitMark >= o.tp1 : exitMark <= o.tp1)) {
             const closeFraction = o.tp2 !== null ? (o.partialPct / 100.0) : 1.0;
             const closeQty = Math.min(o.remainingQty, o.qty * closeFraction);
-            const pnl = (o.tp1 - o.entry) * dir * closeQty;
+            const pnl = (o.tp1 - o.entry) * dir * closeQty * cs;
             o.realizedPnl += pnl;
             this.state.balance += pnl;
             o.remainingQty = Math.max(0, o.remainingQty - closeQty);
@@ -246,7 +274,7 @@
             } else {
               o.status = 'RUNNER';
               if (o.autoBe) o.sl = o.entry;
-              o.unrealizedPnl = (exitMark - o.entry) * dir * o.remainingQty;
+              o.unrealizedPnl = (exitMark - o.entry) * dir * o.remainingQty * cs;
             }
             dirty = true;
             this.onEvent({
@@ -290,8 +318,9 @@
       if (!o || (o.status !== 'OPEN' && o.status !== 'RUNNER')) return false;
       const closeQty = Math.min(o.remainingQty, o.remainingQty * fraction);
       const dir = o.side === 'BUY' ? 1 : -1;
+      const cs = Number(o.contractSize) > 0 ? Number(o.contractSize) : contractSizeFor(o.symbol);
       const mark = o.lastMark || o.entry;
-      const pnl = (mark - o.entry) * dir * closeQty;
+      const pnl = (mark - o.entry) * dir * closeQty * cs;
       o.realizedPnl += pnl;
       this.state.balance += pnl;
       o.remainingQty = Math.max(0, o.remainingQty - closeQty);
@@ -302,7 +331,7 @@
         o.closedAt = Date.now();
         o.status = 'CLOSED_MANUAL';
       } else {
-        o.unrealizedPnl = (mark - o.entry) * dir * o.remainingQty;
+        o.unrealizedPnl = (mark - o.entry) * dir * o.remainingQty * cs;
       }
       this._save();
       this.onUpdate();
@@ -313,8 +342,9 @@
       const o = this.state.orders.find(x => x.id === id);
       if (!o || (o.status !== 'OPEN' && o.status !== 'RUNNER')) return false;
       const dir = o.side === 'BUY' ? 1 : -1;
+      const cs = Number(o.contractSize) > 0 ? Number(o.contractSize) : contractSizeFor(o.symbol);
       const mark = Number.isFinite(currentPrice) ? currentPrice : (o.lastMark || o.entry);
-      const pnl = (mark - o.entry) * dir * o.remainingQty;
+      const pnl = (mark - o.entry) * dir * o.remainingQty * cs;
       o.realizedPnl += pnl;
       this.state.balance += pnl;
       o.unrealizedPnl = 0;
@@ -384,5 +414,5 @@
     }
   }
 
-  return { TradeDesk };
+  return { TradeDesk, contractSizeFor };
 }));
