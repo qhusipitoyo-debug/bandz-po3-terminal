@@ -925,6 +925,32 @@
     const ndxChg = ind.nasdaq && Number.isFinite(ind.nasdaq.chgPct) ? ind.nasdaq.chgPct : null;
     const spxChg = ind.spx && Number.isFinite(ind.spx.chgPct) ? ind.spx.chgPct : null;
 
+    // News Guard recommendation badge — surfaces regime.newsGuardRecommended with its triggers
+    const ngBadge = $('#macroNewsGuardBadge');
+    if (ngBadge) {
+      let ngReasons = Array.isArray(rep.regime.newsGuardReasons)
+        ? rep.regime.newsGuardReasons.slice()
+        : (typeof Macro.newsGuardReasons === 'function'
+          ? Macro.newsGuardReasons({
+              shockCount: rep.news && rep.news.summary ? rep.news.summary.shockCount : 0,
+              vix: ind.vix && Number.isFinite(ind.vix.price) ? ind.vix.price : NaN,
+              dxyChg: dxyChg != null ? dxyChg : NaN
+            })
+          : []);
+      let ngOn = Boolean(rep.regime.newsGuardRecommended) || ngReasons.length > 0;
+      if (nyNowWin) {
+        ngReasons = ngReasons.concat([`Jendela ${nyNowWin}`]);
+        ngOn = true;
+      }
+      ngBadge.className = `badge-pill ${ngOn ? 'sell' : 'buy'}`;
+      ngBadge.textContent = ngOn
+        ? `🗞️ NEWS GUARD: AKTIFKAN (${ngReasons.join(' · ') || 'pemicu aktif'})`
+        : '🛡️ NEWS GUARD: aman';
+      ngBadge.title = ngOn
+        ? 'Pemicu makro ekstrem terdeteksi — tunda entry, nyalakan News Guard, dan tunggu jendela 08:30 / 14:00 NY lewat serta spike ATR mereda.'
+        : 'Tidak ada pemicu: shock news < 2, VIX < 25, dan |DXY| harian < 0.80%.';
+    }
+
     const kpis = [
       {
         title: ind.dxy && ind.dxy.isProxy ? 'DXY Proxy (1/EUR)' : 'DXY Dollar Index',

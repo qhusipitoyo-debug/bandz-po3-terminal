@@ -502,7 +502,35 @@ async function testChecklistHardening() {
   assert.ok(html.includes('Bonferroni'), 'Audit panel must disclose multiple-testing correction');
   assert.ok(html.includes('id="qtyContractHint"'), 'Ticket must show the per-instrument contract size');
 
-  console.log('✓ testChecklistHardening passed (Bonferroni m=6 / independence / gold basis / labels)');
+  // ── 6) News Guard recommendation must be surfaced with its triggers ────────
+  assert.equal(Macro.newsGuardReasons({ shockCount: 0, vix: 18, dxyChg: 0.3 }).length, 0, 'Quiet macro must list no trigger');
+  assert.ok(Macro.newsGuardReasons({ shockCount: 3, vix: 18, dxyChg: 0.1 })[0].includes('berita shock'));
+  assert.ok(Macro.newsGuardReasons({ shockCount: 0, vix: 26.5, dxyChg: 0.1 })[0].includes('VIX 26.5'));
+  assert.ok(Macro.newsGuardReasons({ shockCount: 0, vix: 18, dxyChg: -1.25 })[0].includes('-1.25%'));
+
+  const macroRep = Macro.evaluateMacroSentiment({
+    sourceMode: 'test',
+    indicators: {
+      dxy: { available: true, price: 103.5, chgPct: -0.9, history: [] },
+      us10y: { available: true, price: 4.18, chgBps: -5, chgPct: -1.2, history: [] },
+      vix: { available: true, price: 27.5, chgPct: 8 },
+      nasdaq: { available: true, price: 20700, chgPct: -1.1, history: [] },
+      fng: { available: true, value: 30, label: 'Fear', delta: -8 },
+      cryptoGlobal: { available: true, totalMcapChgPct: -2.0 }
+    },
+    assetSeries: {},
+    news: []
+  });
+  assert.equal(macroRep.regime.newsGuardRecommended, true, 'VIX 27.5 + |DXY| 0.9% must recommend the news guard');
+  assert.ok(macroRep.regime.newsGuardReasons.length >= 2, 'Every trigger must be listed, not just a boolean');
+  assert.ok(macroRep.regime.newsGuardReasons.some(r => r.includes('VIX')));
+  assert.ok(macroRep.regime.newsGuardReasons.some(r => r.includes('DXY')));
+
+  assert.ok(html.includes('id="macroNewsGuardBadge"'), 'Macro panel must render the News Guard badge');
+  const appSrc = fs.readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+  assert.ok(appSrc.includes('macroNewsGuardBadge'), 'app.js must populate the News Guard badge');
+
+  console.log('✓ testChecklistHardening passed (Bonferroni m=6 / independence / gold basis / labels / news guard)');
 }
 
 testTimeframeAndBuckets();

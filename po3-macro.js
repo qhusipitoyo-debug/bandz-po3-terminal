@@ -330,6 +330,25 @@
   }
 
   /**
+   * Human-readable triggers behind regime.newsGuardRecommended, so the UI can show
+   * *why* the news guard should be armed instead of only a yes/no flag.
+   * Triggers: >= 2 shock headlines, VIX >= 25, or |DXY daily change| >= 0.80%.
+   */
+  function newsGuardReasons(payload) {
+    const p = payload || {};
+    const reasons = [];
+    const shock = Number.isFinite(p.shockCount) ? p.shockCount : 0;
+    const vix = Number.isFinite(p.vix) ? p.vix : NaN;
+    const dxy = Number.isFinite(p.dxyChg) ? p.dxyChg : NaN;
+    if (shock >= 2) reasons.push(`${shock}x berita shock`);
+    if (Number.isFinite(vix) && vix >= 25) reasons.push(`VIX ${vix.toFixed(1)}`);
+    if (Number.isFinite(dxy) && Math.abs(dxy) >= 0.8) {
+      reasons.push(`DXY ${dxy >= 0 ? '+' : ''}${dxy.toFixed(2)}%`);
+    }
+    return reasons;
+  }
+
+  /**
    * Main evaluation entrypoint producing regime, correlations, news classification,
    * Anthropic/AI IPO catalyst state, and per-asset macro matrix.
    */
@@ -400,13 +419,19 @@
       regimeTone = 'bear';
     }
 
-    const newsGuardRecommended = newsRes.summary.shockCount >= 2 || vixPrice >= 25 || Math.abs(dxyChg) >= 0.8;
+    const newsGuardReasonsList = newsGuardReasons({
+      shockCount: newsRes.summary.shockCount,
+      vix: vixPrice,
+      dxyChg
+    });
+    const newsGuardRecommended = newsGuardReasonsList.length > 0;
     const regime = {
       key: regimeKey,
       label: regimeLabel,
       tone: regimeTone,
       score,
-      newsGuardRecommended
+      newsGuardRecommended,
+      newsGuardReasons: newsGuardReasonsList
     };
 
     const btcNdxCorr = correlations.BTCUSDT && correlations.BTCUSDT.nasdaq ? correlations.BTCUSDT.nasdaq : { corr: 0, beta: 0 };
@@ -441,6 +466,7 @@
     classifyNewsItems,
     evaluateAnthropicAndAiCatalyst,
     evaluateAssetMacroBias,
+    newsGuardReasons,
     evaluateMacroSentiment
   };
 }));
