@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 
 DEFAULT_PORT = 8080
 DIRECTORY = os.path.dirname(os.path.abspath(__file__))
@@ -23,6 +24,18 @@ DIRECTORY = os.path.dirname(os.path.abspath(__file__))
 BINANCE_VISION_REST = "https://data-api.binance.vision/api/v3"
 GOLD_API_BASE = "https://api.gold-api.com/price"
 YAHOO_CHART_BASE = "https://query1.finance.yahoo.com/v8/finance/chart"
+ALT_FNG_URL = "https://api.alternative.me/fng/?limit=2"
+COINGECKO_GLOBAL_URL = "https://api.coingecko.com/api/v3/global"
+GOOGLE_NEWS_RSS_MACRO_URL = (
+    "https://news.google.com/rss/search?q="
+    "(gold+OR+XAU+OR+bitcoin+OR+DXY+OR+Fed+OR+%22Treasury+yield%22+OR+CPI+OR+FOMC)"
+    "&hl=en-US&gl=US&ceid=US:en"
+)
+GOOGLE_NEWS_RSS_AI_URL = (
+    "https://news.google.com/rss/search?q="
+    "(%22Anthropic%22+IPO+OR+Nasdaq+AI+OR+OpenAI)"
+    "&hl=en-US&gl=US&ceid=US:en"
+)
 
 # Simple in-memory TTL cache to prevent upstream rate limits when multiple panels poll
 _CACHE = {}
@@ -30,6 +43,7 @@ _CACHE_LOCK = threading.Lock()
 _QUOTES_LOCK = threading.Lock()
 _CACHE_TTL_CANDLES = 8.0
 _CACHE_TTL_QUOTES = 1.5
+_CACHE_TTL_MACRO = 90.0
 
 ASSET_PEERS = {
     "XAUUSD": ["SI=F", "EURUSD=X", "GBPUSD=X"],
@@ -487,6 +501,165 @@ def fetch_po3_bundle(symbol: str, interval: str = "5m", limit: int = 720):
     return res
 
 
+def _fetch_yahoo_factor_series(yahoo_sym: str, label: str, is_yield: bool = False):
+    """Fetches Yahoo daily summary (prev close + spot) and 1h history for rolling macro correlation."""
+    try:
+        # 1d chart gives exact daily previousClose; 1h chart gives intraday history bars
+        url_d = f"{YAHOO_CHART_BASE}/{urllib.parse.quote(yahoo_sym)}?interval=1d&range=5d"
+        d_json = _http_get_json(url_d, timeout=6.0)
+        d_res = ((d_json.get("chart") or {}).get("result") or [{}])[0]
+        d_meta = d_res.get("meta") or {}
+        d_closes = [c for c in (((d_res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []) if c is not None]
+        price = d_meta.get("regularMarketPrice") or (d_closes[-1] if d_closes else None)
+        prev = d_closes[-2] if len(d_closes) >= 2 else (d_meta.get("chartPreviousClose") or price)
+
+        bars_1h = []
+        try:
+            bars_1h = [{"t": b["t"], "c": b["c"]} for b in fetch_yahoo_klines(yahoo_sym, "1h", 120)]
+        except Exception:
+            bars_1h = []
+
+        if price is None or prev is None or prev <= 0:
+            return {"symbol": yahoo_sym, "label": label, "available": False, "history": bars_1h}
+
+        chg_pct = ((float(price) - float(prev)) / float(prev)) * 100.0
+        out = {
+            "symbol": yahoo_sym,
+            "label": label,
+            "available": True,
+            "price": round(float(price), 3),
+            "prevClose": round(float(prev), 3),
+            "chgPct": round(chg_pct, 3),
+            "history": bars_1h,
+        }
+        if is_yield:
+            out["chgBps"] = round((float(price) - float(prev)) * 100.0, 2)
+        return out
+    except Exception:
+        return {"symbol": yahoo_sym, "label": label, "available": False, "history": []}
+
+
+def _parse_google_rss(url: str, limit: int = 8):
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
+    )
+    with urllib.request.urlopen(req, timeout=7.0) as resp:
+        xml_bytes = resp.read()
+    root = ET.fromstring(xml_bytes)
+    items = []
+    for item in root.findall("./channel/item")[:limit]:
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        pub_date = (item.findtext("pubDate") or "").strip()
+        source_el = item.find("source")
+        source = (source_el.text or "").strip() if source_el is not None and source_el.text else "Google News"
+        if title:
+            items.append({
+                "title": title,
+                "link": link,
+                "pubDate": pub_date,
+                "source": source,
+            })
+    return items
+
+
+def _fetch_google_news_rss(limit: int = 12):
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_macro = pool.submit(_parse_google_rss, GOOGLE_NEWS_RSS_MACRO_URL, 8)
+        f_ai = pool.submit(_parse_google_rss, GOOGLE_NEWS_RSS_AI_URL, 6)
+        macro_items = f_macro.result()
+        ai_items = f_ai.result()
+
+    # Interleave macro/gold/BTC/Fed with AI/Anthropic headlines and deduplicate by title
+    seen = set()
+    merged = []
+    max_len = max(len(macro_items), len(ai_items))
+    for i in range(max_len):
+        for bucket in (macro_items, ai_items):
+            if i < len(bucket):
+                it = bucket[i]
+                key = it["title"].lower()
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(it)
+                    if len(merged) >= limit:
+                        return merged
+    return merged[:limit]
+
+
+def fetch_macro_snapshot():
+    now = time.time()
+    cached = _CACHE.get("macro:snap")
+    if cached and (now - cached[0]) < _CACHE_TTL_MACRO:
+        return cached[1]
+
+    def _safe_fng():
+        try:
+            data = _http_get_json(ALT_FNG_URL, timeout=5.0)
+            rows = data.get("data") or []
+            cur = rows[0] if len(rows) > 0 else {}
+            prv = rows[1] if len(rows) > 1 else {}
+            val = int(cur.get("value")) if cur.get("value") is not None else None
+            pval = int(prv.get("value")) if prv.get("value") is not None else val
+            return {
+                "available": val is not None,
+                "value": val,
+                "label": cur.get("value_classification") or "n/a",
+                "prevValue": pval,
+                "delta": (val - pval) if (val is not None and pval is not None) else 0,
+            }
+        except Exception:
+            return {"available": False, "value": None, "label": "n/a", "prevValue": None, "delta": 0}
+
+    def _safe_coingecko_global():
+        try:
+            d = _http_get_json(COINGECKO_GLOBAL_URL, timeout=5.0).get("data") or {}
+            btc_dom = ((d.get("market_cap_percentage") or {}).get("btc"))
+            chg = d.get("market_cap_change_percentage_24h_usd")
+            return {
+                "available": chg is not None,
+                "totalMcapChgPct": round(float(chg), 2) if chg is not None else None,
+                "btcDom": round(float(btc_dom), 2) if btc_dom is not None else None,
+            }
+        except Exception:
+            return {"available": False, "totalMcapChgPct": None, "btcDom": None}
+
+    def _safe_news():
+        try:
+            return _fetch_google_news_rss(14)
+        except Exception:
+            return []
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        f_dxy = pool.submit(_fetch_yahoo_factor_series, "DX-Y.NYB", "DXY Index", False)
+        f_10y = pool.submit(_fetch_yahoo_factor_series, "^TNX", "US 10Y Yield", True)
+        f_vix = pool.submit(_fetch_yahoo_factor_series, "^VIX", "VIX Volatility", False)
+        f_ndx = pool.submit(_fetch_yahoo_factor_series, "^IXIC", "Nasdaq Composite", False)
+        f_spx = pool.submit(_fetch_yahoo_factor_series, "^GSPC", "S&P 500", False)
+        f_fng = pool.submit(_safe_fng)
+        f_cg = pool.submit(_safe_coingecko_global)
+        f_news = pool.submit(_safe_news)
+
+        res = {
+            "sourceMode": "backend",
+            "updatedAt": int(now * 1000),
+            "indicators": {
+                "dxy": f_dxy.result(),
+                "us10y": f_10y.result(),
+                "vix": f_vix.result(),
+                "nasdaq": f_ndx.result(),
+                "spx": f_spx.result(),
+                "fng": f_fng.result(),
+                "cryptoGlobal": f_cg.result(),
+            },
+            "news": f_news.result(),
+        }
+
+    _CACHE["macro:snap"] = (now, res)
+    return res
+
+
 class BandzTerminalHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=DIRECTORY, **kwargs)
@@ -515,6 +688,15 @@ class BandzTerminalHandler(http.server.SimpleHTTPRequestHandler):
         if parsed.path == "/api/quotes":
             try:
                 self._send_json({"ok": True, "ts": int(time.time() * 1000), "quotes": fetch_live_quotes()})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=500)
+            return
+
+        if parsed.path == "/api/macro":
+            try:
+                self._send_json({"ok": True, **fetch_macro_snapshot()})
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as exc:

@@ -6,11 +6,12 @@
 
   const Engine = window.BandzPo3Engine;
   const Stats = window.BandzPo3Stats;
+  const Macro = window.BandzPo3Macro;
   const { MARKETS, LiveFeedManager } = window.BandzFeedManager;
   const { TradeDesk } = window.BandzTradeDesk;
   const ChartClass = window.BandzPo3Chart;
 
-  const SETTINGS_KEY = 'bandz_po3_settings_v2';
+  const SETTINGS_KEY = 'bandz_po3_settings_v3';
   const $ = sel => document.querySelector(sel);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -30,6 +31,8 @@
     scannerResults: {},
     deepDatasetsCache: {},
     lastAudit: null,
+    macroReport: null,
+    macroTimer: null,
     settings: loadSettings(),
     analysis: null
   };
@@ -212,6 +215,7 @@
 
   // ── Market & Timeframe Switching ──────────────────────────────────────────
   async function switchMarket(symbol, tf) {
+    const tfChanged = tf && tf !== APP.tf;
     APP.symbol = symbol;
     APP.tf = tf;
     $('#selectSymbol').value = symbol;
@@ -234,6 +238,7 @@
 
     if (chart) chart.resetView();
     await feed.switchMarket(symbol, tf);
+    if (tfChanged) scanAllMarkets();
   }
 
   // ── Bandz Po3 Engine Execution ────────────────────────────────────────────
@@ -276,6 +281,7 @@
     });
 
     APP.analysis = result;
+    APP.scannerResults[APP.symbol] = result;
 
     // Emit live notifications only for events occurring AFTER page boot
     if (!isFreshLoad && result.alertLog.length > 0) {
@@ -296,6 +302,11 @@
     renderPo3Header();
     renderSignalPanel();
     renderPeersAndChecklist();
+    renderSingleScannerCard(APP.symbol, result);
+    if (APP.macroReport) {
+      renderMacroPanel();
+      updateScannerMacroTags();
+    }
     updateChartOnly();
     if (APP.deskTab === 'po3stats' || APP.deskTab === 'alerts') renderDeskTable();
   }
@@ -336,7 +347,15 @@
     actBanner.className = `sig-action-row ${sp.action.tone === 'bull' ? 'bull' : sp.action.tone === 'bear' ? 'bear' : sp.action.tone === 'accent' ? 'accent' : ''}`;
     $('#sigActionText').textContent = `ACTION: ${sp.action.text}`;
 
+    const qBadge = $('#sigQualityBadge');
+    if (qBadge && an.setupQuality) {
+      const q = an.setupQuality;
+      qBadge.className = `badge-pill ${q.tone === 'bull' ? 'buy' : q.tone === 'bear' ? 'sell' : q.tone === 'accent' ? 'accent' : 'wait'}`;
+      qBadge.textContent = `${q.badge} · ${q.score}/100`;
+    }
+
     const rows = [
+      ['Kualitas / Anti-Fake', sp.quality || { text: '–', tone: 'muted' }],
       ['Phase', sp.phase],
       ['CISD (seq)', sp.cisd],
       ['C3 T-Spot', sp.c3Spot],
@@ -408,6 +427,16 @@
           scheduleAnalysis(0);
         }
       }
+    }
+
+    // Tick every scanner card's Entry / Setup / Phase expiry countdown
+    for (const [sym, res] of Object.entries(APP.scannerResults)) {
+      const el = document.querySelector(`[data-exp-rem="${sym}"]`);
+      if (!el || !res || !res.cardSummary) continue;
+      const expT = res.cardSummary.expTime;
+      if (!Number.isFinite(expT)) continue;
+      const rem = Math.max(expT - nowMs, 0);
+      el.textContent = rem > 0 ? `⏱ ${Engine.fmtDur(rem)}` : 'expired';
     }
   }
 
@@ -696,6 +725,25 @@
   }
 
   // ── Multi-Market Po3 Scanner ──────────────────────────────────────────────
+  function reanalyzeScannerCardsFromCache() {
+    for (const sym of Object.keys(MARKETS)) {
+      const bnd = feed.bundles[`${sym}:${APP.tf}`];
+      if (!bnd || !bnd.bars || !bnd.bars.length) continue;
+      const sp = marketSpec(sym);
+      const res = Engine.analyze({
+        bars: bnd.bars,
+        peers: bnd.peers || [],
+        assetClass: sp.assetClass,
+        chartTf: APP.tf,
+        settings: { ...APP.settings, mintick: sp.mintick, digits: sp.digits },
+        nowMs: Date.now()
+      });
+      APP.scannerResults[sym] = res;
+      renderSingleScannerCard(sym, res);
+    }
+    updateScannerMacroTags();
+  }
+
   async function scanAllMarkets() {
     const syms = Object.keys(MARKETS);
     const grid = $('#scannerGrid');
@@ -727,38 +775,265 @@
         renderSingleScannerCard(sym, res);
       } catch (_) {}
     }));
+    updateScannerMacroTags();
+  }
+
+  function _qualityBadgeCls(tone) {
+    if (tone === 'bull') return 'buy';
+    if (tone === 'bear') return 'sell';
+    if (tone === 'accent') return 'accent';
+    return 'wait';
   }
 
   function renderSingleScannerCard(sym, res) {
     const card = document.getElementById(`scan-card-${sym}`);
-    if (!card) return;
+    if (!card || !res) return;
     const sp = marketSpec(sym);
     const od = res.displayOrder;
+    const q = res.setupQuality || { badge: '⏳ WAIT', tone: 'muted', score: 0, reasons: [] };
+    const cs = res.cardSummary || {};
+    const sk = res.spikeStatus || {};
+
     const toneCls = res.header.phaseTone === 'bull' ? 'bull' : res.header.phaseTone === 'bear' ? 'bear' : '';
-    card.className = `scanner-card ${toneCls}`;
+    const strongCls = q.tier === 'STRONG' ? 'strong-card' : '';
+    card.className = `scanner-card ${toneCls} ${strongCls}`.trim();
+
     const ordBlock = od
-      ? `<div class="mono" style="font-size:11px; margin-top:8px; padding:7px 9px; border-radius:9px; background:rgba(2,9,16,0.7); border:1px solid var(--line);">
-           <b style="color:${od.side === 1 ? 'var(--green)' : 'var(--red)'};">${od.side === 1 ? '▲ BUY' : '▼ SELL'} ${od.kind} [${res.helpers.poOrdStatusTxt(od)}]</b><br>
-           Entry: <b>${res.helpers.fmtPrice(od.entry)}</b> · SL: <b style="color:var(--red);">${res.helpers.fmtPrice(od.sl)}</b><br>
-           TP1: <b style="color:var(--green);">${res.helpers.fmtPrice(od.tp1)}</b> · TP2: <b style="color:var(--green);">${res.helpers.fmtPrice(od.tp2)}</b>
+      ? `<div class="sc-levels-box mono">
+           <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+             <b style="color:${od.side === 1 ? 'var(--green)' : 'var(--red)'};">${od.side === 1 ? '▲ BUY' : '▼ SELL'} ${esc(od.kind)} [${esc(res.helpers.poOrdStatusTxt(od))}]</b>
+             <span style="color:var(--muted); font-size:10.5px;">R:R 1:${Number.isFinite(cs.rr1) ? cs.rr1.toFixed(1) : '–'} / 1:${Number.isFinite(cs.rr2) ? cs.rr2.toFixed(1) : '–'}</span>
+           </div>
+           <div class="sc-levels-grid">
+             <span>Entry: <b>${esc(res.helpers.fmtPrice(od.entry))}</b></span>
+             <span>SL: <b style="color:var(--red);">${esc(res.helpers.fmtPrice(od.sl))}</b></span>
+             <span>TP1: <b style="color:var(--green);">${esc(res.helpers.fmtPrice(od.tp1))}</b></span>
+             <span>TP2: <b style="color:var(--green);">${esc(res.helpers.fmtPrice(od.tp2))}</b></span>
+           </div>
          </div>`
-      : `<div style="font-size:11px; color:var(--muted); margin-top:8px;">${esc(res.signalPanel.action.text)}</div>`;
+      : `<div class="sc-levels-box" style="color:var(--muted);">
+           <div style="font-weight:700; color:#dff5fb; margin-bottom:2px;">${esc(res.signalPanel.action.text)}</div>
+           <div class="mono" style="font-size:10.5px;">C3: ${esc(res.signalPanel.c3Spot.text)}</div>
+         </div>`;
+
+    const expColor = cs.isExpired || (Number.isFinite(cs.expRemMs) && cs.expRemMs < 600000) ? 'var(--amber)' : 'var(--aqua)';
+    const expRow = `
+      <div class="sc-expiry-row mono">
+        <span style="color:var(--muted);">${esc(cs.expKind || 'EXP')}: <b style="color:#dff5fb;">${esc(cs.expClock || '–')} NY</b></span>
+        <b data-exp-rem="${esc(sym)}" style="color:${expColor};">${cs.expRemTxt && cs.expRemTxt !== '–' ? `⏱ ${esc(cs.expRemTxt)}` : '–'}</b>
+      </div>
+    `;
+
+    const checkPills = (q.reasons || []).slice(0, 5).map(r => `<span class="sc-check-pill">${esc(r)}</span>`).join('');
+    const spikeCol = sk.blocked || sk.spikeWarning ? 'var(--red)' : 'var(--green)';
+    const spikeTxt = sk.blocked
+      ? `⚡ SPIKE BLOCK (${sk.recentMaxZ}x)`
+      : `ATR ${Number(sk.curZ || 0).toFixed(1)}x${sk.newsWindow ? ' · NEWS!' : ''}`;
 
     card.innerHTML = `
       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
-        <b style="font:800 14px Manrope;">${esc(sp.short)}</b>
+        <b style="font:800 14.5px Manrope;">${esc(sp.short)}</b>
         <span class="badge-pill ${res.header.phaseTone === 'bull' ? 'buy' : res.header.phaseTone === 'bear' ? 'sell' : 'wait'}">${esc(res.header.phaseLabel)}</span>
       </div>
-      <div style="display:flex; justify-content:space-between; align-items:baseline; margin-top:5px;">
+      <div style="display:flex; justify-content:space-between; align-items:baseline;">
         <span class="mono" style="font:800 17px var(--font-mono);">${fmtPx(sym, res.lastPrice)}</span>
         <span class="mono" style="font-size:11px; color:var(--aqua);">${esc(res.chartTfLabel)} → ${esc(res.srcTfLabel)} · SMT ${esc(res.header.smtArrow)}</span>
       </div>
+      <div class="sc-quality-bar">
+        <span class="badge-pill ${_qualityBadgeCls(q.tone)}">${esc(q.badge)} · ${q.score}/100</span>
+        <span class="mono" style="font-size:10.5px; color:${spikeCol}; font-weight:700;">${esc(spikeTxt)}</span>
+      </div>
       ${ordBlock}
+      ${expRow}
+      <div class="sc-checks">${checkPills}</div>
+      <div class="sc-macro-tag mono" id="scan-macro-${esc(sym)}">Makro / DXY: memuat korelasi...</div>
     `;
     card.onclick = () => {
       switchMarket(sym, APP.tf);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     };
+  }
+
+  // ── Global Macro, DXY / Yield Correlation & Live News Sentiment ───────────
+  async function refreshMacroSentiment(force = false) {
+    if (!Macro) return;
+    try {
+      const raw = await feed.loadMacroData(force);
+      APP.macroReport = Macro.evaluateMacroSentiment(raw);
+      renderMacroPanel();
+      updateScannerMacroTags();
+    } catch (e) {
+      console.warn('[Macro] Load error:', e);
+    }
+  }
+
+  function updateScannerMacroTags() {
+    if (!Macro || !APP.macroReport) return;
+    const rep = APP.macroReport;
+    for (const sym of Object.keys(MARKETS)) {
+      const el = document.getElementById(`scan-macro-${sym}`);
+      if (!el) continue;
+      const res = APP.scannerResults[sym];
+      const poSide = res && res.cardSummary ? res.cardSummary.side : 0;
+      const corrs = rep.correlations[sym] || {};
+      const bias = Macro.evaluateAssetMacroBias(sym, rep.indicators, corrs, rep.regime, rep.aiCatalyst, poSide);
+      const rTxt = corrs.dxy && corrs.dxy.available ? `DXY r=${corrs.dxy.corr}` : 'DXY r=n/a';
+      const yTxt = corrs.us10y && corrs.us10y.available ? ` · 10Y r=${corrs.us10y.corr}` : '';
+      const col = bias.tone === 'bull' ? 'var(--green)' : bias.tone === 'bear' ? 'var(--red)' : 'var(--muted)';
+      el.innerHTML = `<span style="color:${col}; font-weight:700;">${esc(bias.verdict)}</span> · <span>${esc(rTxt + yTxt)}</span>`;
+    }
+  }
+
+  function renderMacroPanel() {
+    if (!Macro || !APP.macroReport) return;
+    const rep = APP.macroReport;
+    const ind = rep.indicators || {};
+
+    const srcBadge = $('#macroSourceBadge');
+    if (srcBadge) {
+      srcBadge.className = `badge-pill ${rep.sourceMode === 'backend' ? 'buy' : 'accent'}`;
+      srcBadge.textContent = rep.sourceMode === 'backend'
+        ? 'LIVE PROXY (Yahoo DXY/10Y/VIX/NDX + Google News)'
+        : 'STATIC CORS (EUR⁻¹ DXY + F&G + CoinGecko + HN AI/Fed)';
+    }
+    const regBadge = $('#macroRegimeBadge');
+    if (regBadge) {
+      regBadge.className = `badge-pill ${_qualityBadgeCls(rep.regime.tone)}`;
+      regBadge.textContent = `${rep.regime.label} (${rep.regime.score >= 0 ? '+' : ''}${rep.regime.score})`;
+    }
+
+    const activeSk = APP.analysis && APP.analysis.spikeStatus ? APP.analysis.spikeStatus : null;
+    const nyNowWin = Engine.isNyNewsWindow(Date.now());
+    const dxyChg = ind.dxy && Number.isFinite(ind.dxy.chgPct) ? ind.dxy.chgPct : null;
+    const yldBps = ind.us10y && Number.isFinite(ind.us10y.chgBps) ? ind.us10y.chgBps : null;
+    const ndxChg = ind.nasdaq && Number.isFinite(ind.nasdaq.chgPct) ? ind.nasdaq.chgPct : null;
+    const spxChg = ind.spx && Number.isFinite(ind.spx.chgPct) ? ind.spx.chgPct : null;
+
+    const kpis = [
+      {
+        title: ind.dxy && ind.dxy.isProxy ? 'DXY Proxy (1/EUR)' : 'DXY Dollar Index',
+        val: ind.dxy && ind.dxy.available ? `${ind.dxy.price.toFixed(2)}` : '–',
+        sub: dxyChg != null ? `${dxyChg >= 0 ? '+' : ''}${dxyChg.toFixed(2)}% (${dxyChg >= 0 ? 'USD Kuat / Tekan Gold' : 'USD Lemah / Tailwind'})` : 'Offline',
+        color: dxyChg != null ? (dxyChg <= 0 ? 'var(--green)' : 'var(--red)') : 'var(--muted)'
+      },
+      {
+        title: 'US 10Y Treasury Yield',
+        val: ind.us10y && ind.us10y.available ? `${ind.us10y.price.toFixed(3)}%` : 'Proxy Only',
+        sub: yldBps != null ? `${yldBps >= 0 ? '+' : ''}${yldBps.toFixed(1)} bps (${ind.us10y.chgPct >= 0 ? '+' : ''}${ind.us10y.chgPct}%)` : (ind.us10y && ind.us10y.reason) || 'Butuh server.py',
+        color: yldBps != null ? (yldBps <= 0 ? 'var(--green)' : 'var(--red)') : 'var(--muted)'
+      },
+      {
+        title: 'Nasdaq & S&P 500',
+        val: ind.nasdaq && ind.nasdaq.available ? `${ind.nasdaq.price.toLocaleString('en-US', { maximumFractionDigits: 1 })}` : 'Proxy Only',
+        sub: ndxChg != null ? `NDX ${ndxChg >= 0 ? '+' : ''}${ndxChg.toFixed(2)}%${spxChg != null ? ` · SPX ${spxChg >= 0 ? '+' : ''}${spxChg.toFixed(2)}%` : ''}` : 'Gunakan server.py untuk ^IXIC',
+        color: ndxChg != null ? (ndxChg >= 0 ? 'var(--green)' : 'var(--red)') : 'var(--muted)'
+      },
+      {
+        title: 'VIX & Fear & Greed',
+        val: ind.fng && ind.fng.available ? `F&G ${ind.fng.value} (${ind.fng.label})` : '–',
+        sub: `${ind.vix && ind.vix.available ? `VIX ${ind.vix.price.toFixed(2)} (${ind.vix.chgPct >= 0 ? '+' : ''}${ind.vix.chgPct}%)` : 'VIX proxy only'} · ΔF&G ${ind.fng && ind.fng.delta >= 0 ? '+' : ''}${ind.fng ? ind.fng.delta : 0}`,
+        color: ind.fng && ind.fng.value <= 25 ? 'var(--red)' : ind.fng && ind.fng.value >= 60 ? 'var(--green)' : 'var(--amber)'
+      },
+      {
+        title: 'Kripto Micro Flows',
+        val: ind.cryptoGlobal && ind.cryptoGlobal.available ? `BTC Dom ${ind.cryptoGlobal.btcDom}%` : '–',
+        sub: ind.cryptoGlobal && ind.cryptoGlobal.available ? `Mcap 24h: ${ind.cryptoGlobal.totalMcapChgPct >= 0 ? '+' : ''}${ind.cryptoGlobal.totalMcapChgPct}%` : 'CoinGecko n/a',
+        color: ind.cryptoGlobal && ind.cryptoGlobal.totalMcapChgPct >= 0 ? 'var(--green)' : 'var(--red)'
+      },
+      {
+        title: `Spike & News Guard (${APP.symbol})`,
+        val: activeSk ? `${activeSk.curZ}x / ${activeSk.maxZ}x ATR` : 'Siaga',
+        sub: `${APP.settings.poSpikeFilter ? 'Spike Filter ON' : 'Spike OFF'} · ${nyNowWin ? nyNowWin : (APP.settings.poNewsGuard ? 'News Guard ON' : 'Diluar jendela 8:30/14:00 NY')}`,
+        color: (activeSk && activeSk.blocked) || nyNowWin ? 'var(--red)' : 'var(--green)'
+      }
+    ];
+
+    const grid = $('#macroCardsGrid');
+    if (grid) {
+      grid.innerHTML = kpis.map(k => `
+        <div class="macro-kpi" style="border-left-color:${k.color};">
+          <small>${esc(k.title)}</small>
+          <b>${esc(k.val)}</b>
+          <span style="color:${k.color};">${esc(k.sub)}</span>
+        </div>
+      `).join('');
+    }
+
+    const aiBox = $('#macroAiCatalystBox');
+    if (aiBox && rep.aiCatalyst) {
+      const ai = rep.aiCatalyst;
+      const col = ai.tone === 'bull' ? 'var(--green)' : ai.tone === 'bear' ? 'var(--red)' : 'var(--aqua)';
+      aiBox.style.borderLeftColor = col;
+      aiBox.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+          <b style="font:800 13px Manrope; color:${col};">🤖 AI / Anthropic IPO &amp; Tech Beta: ${esc(ai.title)}</b>
+          <span class="badge-pill ${_qualityBadgeCls(ai.tone)}">${ai.decoupled ? 'DECOUPLED CLAMP' : `β Nasdaq ${ai.effectiveBeta}`}</span>
+        </div>
+        <div style="font-size:11.5px; color:#dff5fb; line-height:1.45;">${esc(ai.detail)}</div>
+      `;
+    }
+
+    const corrWrap = $('#macroCorrWrap');
+    if (corrWrap) {
+      const syms = Object.keys(MARKETS);
+      corrWrap.innerHTML = `
+        <table class="data-table mono">
+          <thead>
+            <tr>
+              <th>Aset</th>
+              <th>Corr DXY</th>
+              <th>Corr US10Y</th>
+              <th>Corr / β Nasdaq</th>
+              <th>Alignment vs Po3</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${syms.map(sym => {
+              const c = rep.correlations[sym] || {};
+              const res = APP.scannerResults[sym] || (sym === APP.symbol ? APP.analysis : null);
+              const poSide = res && res.cardSummary ? res.cardSummary.side : 0;
+              const bias = Macro.evaluateAssetMacroBias(sym, ind, c, rep.regime, rep.aiCatalyst, poSide);
+              const dR = c.dxy && c.dxy.available ? `${c.dxy.corr.toFixed(2)} (${c.dxy.strength})` : '–';
+              const yR = c.us10y && c.us10y.available ? `${c.us10y.corr.toFixed(2)}` : 'n/a';
+              const nR = c.nasdaq && c.nasdaq.available ? `${c.nasdaq.corr.toFixed(2)} / β=${c.nasdaq.beta.toFixed(2)}` : 'n/a';
+              const isAct = sym === APP.symbol ? 'background:rgba(39,213,224,0.08);' : '';
+              return `
+                <tr style="${isAct}">
+                  <td><b>${esc(sym)}</b></td>
+                  <td style="color:${c.dxy && c.dxy.corr < -0.25 ? 'var(--green)' : c.dxy && c.dxy.corr > 0.25 ? 'var(--red)' : '#dff5fb'};">${esc(dR)}</td>
+                  <td>${esc(yR)}</td>
+                  <td>${esc(nR)}</td>
+                  <td style="color:${bias.tone === 'bull' ? 'var(--green)' : bias.tone === 'bear' ? 'var(--red)' : 'var(--muted)'}; font-weight:700;">${esc(bias.verdict)}</td>
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+        </table>
+      `;
+    }
+
+    const newsList = $('#macroNewsList');
+    const newsSum = $('#macroNewsSummary');
+    if (newsSum && rep.news && rep.news.summary) {
+      const s = rep.news.summary;
+      newsSum.textContent = `${s.total} item · Bull ${s.bullishCount} / Bear ${s.bearishCount} · Shock ${s.shockCount} · AI/IPO ${s.aiIpoCount}`;
+    }
+    if (newsList && rep.news) {
+      const items = rep.news.items || [];
+      newsList.innerHTML = items.length ? items.slice(0, 12).map(n => `
+        <a class="macro-news-item" href="${esc(n.link || '#')}" target="_blank" rel="noopener noreferrer">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+            <div style="display:flex; gap:5px; align-items:center; flex-wrap:wrap;">
+              <span class="badge-pill accent">${esc(n.category)}</span>
+              ${n.isShock ? '<span class="badge-pill sell">⚡ SHOCK</span>' : ''}
+              ${n.sentiment === 'BULLISH' ? '<span class="badge-pill buy">BULL</span>' : n.sentiment === 'BEARISH' ? '<span class="badge-pill sell">BEAR</span>' : '<span class="badge-pill wait">NETRAL</span>'}
+            </div>
+            <span class="mono" style="font-size:10px; color:var(--muted);">${esc(n.source)}</span>
+          </div>
+          <b style="font-size:12px; line-height:1.35;">${esc(n.title)}</b>
+        </a>
+      `).join('') : '<div class="macro-news-item">Belum ada feed berita tersedia saat ini.</div>';
+    }
   }
 
   // ── Statistical Winrate & Real-Trading Readiness Audit ────────────────────
@@ -1031,11 +1306,13 @@
       APP.settings.poSpotStrict = e.target.value;
       saveSettings();
       runPo3Analysis(true);
+      reanalyzeScannerCardsFromCache();
     });
     $('#selectPreset').addEventListener('change', e => {
       APP.settings.poPreset = e.target.value;
       saveSettings();
       runPo3Analysis(true);
+      reanalyzeScannerCardsFromCache();
     });
 
     $('#btnTogglePineDrawer').addEventListener('click', () => {
@@ -1061,7 +1338,9 @@
         else if (el.type === 'number') APP.settings[k] = parseFloat(el.value);
         else APP.settings[k] = el.value;
         saveSettings();
+        syncPineInputsFromState();
         runPo3Analysis(true);
+        reanalyzeScannerCardsFromCache();
       });
     });
 
@@ -1070,9 +1349,12 @@
       if (!btn) return;
       const k = btn.getAttribute('data-layer');
       APP.settings[k] = !APP.settings[k];
-      btn.classList.toggle('active', Boolean(APP.settings[k]));
       saveSettings();
+      syncPineInputsFromState();
       runPo3Analysis(true);
+      if (k === 'poSpikeFilter' || k === 'poNewsGuard' || k === 'poOrdOn') {
+        reanalyzeScannerCardsFromCache();
+      }
     });
 
     $('#btnZoomIn').addEventListener('click', () => chart && chart.zoomBy(1.25));
@@ -1197,6 +1479,7 @@
     });
 
     $('#btnScanAll').addEventListener('click', scanAllMarkets);
+    if ($('#btnRefreshMacro')) $('#btnRefreshMacro').addEventListener('click', () => refreshMacroSentiment(true));
     if ($('#btnRunStatsAudit')) $('#btnRunStatsAudit').addEventListener('click', runStatsAudit);
     if ($('#btnCompareCalib')) $('#btnCompareCalib').addEventListener('click', runCalibrationComparison);
     if ($('#auditStressFee')) $('#auditStressFee').addEventListener('change', runStatsAudit);
@@ -1224,6 +1507,10 @@
 
     await feed.start(APP.symbol, APP.tf);
     await scanAllMarkets();
+    refreshMacroSentiment(false);
+    if (!APP.macroTimer) {
+      APP.macroTimer = setInterval(() => refreshMacroSentiment(true), 120000);
+    }
     runStatsAudit();
   });
 }());

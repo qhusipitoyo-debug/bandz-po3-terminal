@@ -185,6 +185,9 @@
           <label class="pine-field"><span>NY Anchor Hour</span>
             <input type="number" step="1" min="0" max="23" data-cfg="poAnchorH" class="ctrl-input mono">
           </label>
+          <label class="pine-field"><span>Max Spike Z (x ATR)</span>
+            <input type="number" step="0.2" min="1.5" max="8" data-cfg="poSpikeMaxZ" class="ctrl-input mono">
+          </label>
         </div>
 
         <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:12px;">
@@ -199,6 +202,8 @@
           <label class="pine-toggle"><input type="checkbox" data-cfg="poOrdC3"> Entry C3</label>
           <label class="pine-toggle"><input type="checkbox" data-cfg="poOrdC4"> Entry C4</label>
           <label class="pine-toggle"><input type="checkbox" data-cfg="poPspOnly"> Only PSP Sequences</label>
+          <label class="pine-toggle"><input type="checkbox" data-cfg="poSpikeFilter"> 🛡️ Filter Spike Volatilitas</label>
+          <label class="pine-toggle"><input type="checkbox" data-cfg="poNewsGuard"> 📰 News Guard (08:30 / 14:00 NY)</label>
         </div>
       </div>
     </div>
@@ -236,6 +241,8 @@
             <button class="chip active" data-layer="po3ShowLevels">Levels/Opens</button>
             <button class="chip active" data-layer="po3ShowLiq">BSL/SSL</button>
             <button class="chip active" data-layer="poOrdOn">Po3 Orders</button>
+            <button class="chip active" data-layer="poSpikeFilter" title="Blokir entry saat volatility spike >= Max Z ATR">🛡 Spike Guard</button>
+            <button class="chip" data-layer="poNewsGuard" title="Blokir entry selama jendela rilis makro 08:30 NY & FOMC 14:00 NY">📰 News Guard</button>
           </div>
           <div class="control-group">
             <button class="btn-action" id="btnZoomIn">＋</button>
@@ -272,8 +279,9 @@
             </div>
           </div>
 
-          <div class="sig-action-row" id="sigActionBanner">
+          <div class="sig-action-row" id="sigActionBanner" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
             <span id="sigActionText">Memuat sinyal...</span>
+            <span class="badge-pill wait" id="sigQualityBadge">⏳ Checking...</span>
           </div>
 
           <table class="sig-panel-table">
@@ -373,13 +381,48 @@
     <div class="panel-box" style="margin-top:18px;">
       <div class="panel-header">
         <div>
-          <div class="eyebrow">Multi-Market Po3 Scanner</div>
+          <div class="eyebrow">Multi-Market Po3 Scanner · Info Kartu Entry, Expired &amp; Validasi Anti-Fake</div>
           <h3>Ringkasan Sinyal Emas &amp; Kripto (Klik untuk Buka di Chart)</h3>
-          <p>Menjalankan algoritma Bandz Po3 Calibrated secara paralel untuk mendeteksi setup aktif di seluruh market target.</p>
+          <p>Menampilkan posisi entry aktif/pending, batas expired real-time, skor Anti-Fake (Kuat/Valid/Risiko Fake), Spike ATR, serta bias DXY/Makro per instrumen.</p>
         </div>
         <button class="btn-action" id="btnScanAll">🔍 Scan Semua Market</button>
       </div>
       <div class="scanner-grid" id="scannerGrid"></div>
+    </div>
+
+    <!-- Macro, DXY/Yield Correlation, Micro Flows, AI/Anthropic IPO Catalyst & Live News/Spike Guard -->
+    <div class="panel-box" style="margin-top:18px;" id="macroSentimentPanel">
+      <div class="panel-header">
+        <div>
+          <div class="eyebrow">Makro, Mikro, Korelasi DXY / US10Y Yield, AI/Anthropic IPO &amp; Filter News/Spike</div>
+          <h3>🌐 Sentimen Market Global &amp; Korelasi Multi-Faktor</h3>
+          <p>Menghitung korelasi &amp; beta 1H live aset terhadap Indeks DXY, Imbal Hasil Obligasi AS 10Y, VIX, sentimen Fear &amp; Greed, rotasi likuiditas AI/Anthropic IPO, serta feed berita makro.</p>
+        </div>
+        <div class="control-group">
+          <span class="badge-pill wait" id="macroSourceBadge">Memuat Sumber...</span>
+          <span class="badge-pill wait" id="macroRegimeBadge">MEMUAT MAKRO...</span>
+          <button class="btn-action" id="btnRefreshMacro">🔄 Refresh Makro</button>
+        </div>
+      </div>
+
+      <div class="macro-kpi-grid" id="macroCardsGrid"></div>
+
+      <div class="macro-split-grid">
+        <div style="display:flex; flex-direction:column; gap:12px;">
+          <div id="macroAiCatalystBox" class="macro-catalyst-box"></div>
+          <div style="overflow-x:auto;">
+            <h4 style="font:800 13px Manrope; color:var(--aqua); margin:0 0 8px;">Matriks Korelasi &amp; Beta 1H (vs DXY, US10Y Yield &amp; Nasdaq)</h4>
+            <div id="macroCorrWrap"></div>
+          </div>
+        </div>
+        <div>
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <h4 style="font:800 13px Manrope; color:var(--aqua); margin:0;">📰 Radar Berita Makro, Fed/Yield, Emas &amp; AI IPO (Real Feed)</h4>
+            <span class="mono" style="font-size:11px; color:var(--muted);" id="macroNewsSummary">–</span>
+          </div>
+          <div class="macro-news-list" id="macroNewsList"></div>
+        </div>
+      </div>
     </div>
 
     <!-- Statistical Win Rate & Real-Trading Readiness Audit -->
@@ -449,6 +492,7 @@
 
   <script src="po3-engine.js"></script>
   <script src="po3-stats.js"></script>
+  <script src="po3-macro.js"></script>
   <script src="feed-manager.js"></script>
   <script src="trade-desk.js"></script>
   <script src="po3-chart.js"></script>

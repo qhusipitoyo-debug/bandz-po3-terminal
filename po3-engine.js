@@ -174,10 +174,13 @@
     poChartLiveOnly: true,
     poNowBars: 3,
 
-    // 11 · Signal quality (anti-fake)
+    // 11 · Signal quality (anti-fake & spike/news guard)
     poSigCloseDir: true,
     poSigWickPct: 0.0,
     poSlAtrFloor: 0.5,
+    poSpikeFilter: true,
+    poSpikeMaxZ: 3.0,
+    poNewsGuard: false,
 
     // Market metadata defaults
     mintick: 0.01,
@@ -194,7 +197,9 @@
     poOrdTp1Rr: 2.0,
     poOrdTp2Mode: 'C1 opposite extreme',
     poOrdTp2Rr: 4.0,
-    poSlAtrFloor: 0.25
+    poSlAtrFloor: 0.25,
+    poSpikeFilter: false,
+    poNewsGuard: false
   };
 
   function tfSeconds(tf) {
@@ -435,6 +440,44 @@
   }
 
   /**
+   * Checks whether timestamp falls inside high-impact US macro release windows (Mon-Fri NY time).
+   * @param {number} tMs Epoch ms
+   * @returns {string|null} Window label if active, else null
+   */
+  function isNyNewsWindow(tMs) {
+    if (!Number.isFinite(tMs)) return null;
+    const pt = getTzParts(tMs, 'America/New_York');
+    const dow = new Date(Date.UTC(pt.year, pt.month - 1, pt.day)).getUTCDay();
+    if (dow === 0 || dow === 6) return null;
+    const mins = pt.hour * 60 + pt.minute;
+    if (mins >= 505 && mins <= 525) return 'US Macro 08:30 NY (CPI/NFP/PCE)';
+    if (mins >= 835 && mins <= 870) return 'FOMC / Fed 14:00 NY';
+    return null;
+  }
+
+  /**
+   * Computes per-bar volatility spike score measured in multiples of trailing ATR(14).
+   */
+  function computeSpikeProfile(bars, atrArr, maxZ = 3.0) {
+    const n = bars.length;
+    const out = new Array(n);
+    const thresh = Number.isFinite(maxZ) && maxZ > 0 ? maxZ : 3.0;
+    for (let i = 0; i < n; i++) {
+      const b = bars[i];
+      const baseAtr = i > 0 && Number.isFinite(atrArr[i - 1]) ? atrArr[i - 1] : atrArr[i];
+      if (!Number.isFinite(baseAtr) || baseAtr <= 0) {
+        out[i] = { z: 0, rangeAtr: 0, moveAtr: 0, isSpike: false };
+        continue;
+      }
+      const rangeAtr = Math.max(0, b.h - b.l) / baseAtr;
+      const moveAtr = i > 0 ? Math.abs(b.c - bars[i - 1].c) / baseAtr : 0;
+      const z = Math.max(rangeAtr, moveAtr);
+      out[i] = { z, rangeAtr, moveAtr, isSpike: z >= thresh };
+    }
+    return out;
+  }
+
+  /**
    * Run Bandz Po3 Profiler on historical+live bars and correlated peers.
    * @param {Object} params
    * @param {Array}  params.bars       [{t, tc, o, h, l, c, v}]
@@ -572,12 +615,28 @@
 
     const atrArr = computeAtr14(bars);
     const ema200Arr = cfg.poTrendFilter === 'EMA200' ? computeEma(bars, 200) : null;
+    const spikeMaxZ = Number.isFinite(cfg.poSpikeMaxZ) && cfg.poSpikeMaxZ > 0 ? cfg.poSpikeMaxZ : 3.0;
+    const spikeArr = computeSpikeProfile(bars, atrArr, spikeMaxZ);
 
     function poTrendOk(side, barIdx) {
       if (!ema200Arr || barIdx < 0 || barIdx >= bars.length) return true;
       const ev = ema200Arr[barIdx];
       if (!Number.isFinite(ev)) return true;
       return side === 1 ? bars[barIdx].c >= ev : bars[barIdx].c <= ev;
+    }
+
+    function isRecentSpikeAt(barIdx, lookback = 2) {
+      for (let k = 0; k < lookback; k++) {
+        const idx = barIdx - k;
+        if (idx >= 0 && idx < spikeArr.length && spikeArr[idx].isSpike) return true;
+      }
+      return false;
+    }
+
+    function poSpikeNewsOk(barIdx, barT) {
+      if (cfg.poSpikeFilter && isRecentSpikeAt(barIdx, 2)) return false;
+      if (cfg.poNewsGuard && isNyNewsWindow(barT)) return false;
+      return true;
     }
 
     // Helper functions operating over current bar state
@@ -1083,6 +1142,7 @@
     function poMakeTrade(rc, kind, entry0, barIdx, barT, atr14) {
       if (!cfg.poOrdOn || !Number.isFinite(entry0) || !Number.isFinite(rc.c2Wick) || !Number.isFinite(rc.c2Rng)) return null;
       if (!poTrendOk(rc.side, barIdx)) return null;
+      if (!poSpikeNewsOk(barIdx, barT)) return null;
       if (poOrdCount(rc.side, rc.c2StartBar) >= cfg.poOrdMaxPer) return null;
       const slip = cfg.poOrdSlip * mintick;
       const market = kind === 'CISD' || cfg.poOrdEntryMode === 'Market';
@@ -1778,8 +1838,15 @@
           !(rc.side === 1 ? rc.c3Close > rc.c2Close : rc.c3Close < rc.c2Close)) miss += ' C3-dir';
         return `filter ${cfg.poSpotStrict} needs:${miss}`;
       }
-      if (!poTrendOk(rc.side, bars.length - 1)) {
+      if (!poTrendOk(rc.side, lastBarIdx)) {
         return `counter-trend vs EMA(200) (${rc.side === 1 ? 'harga < EMA200' : 'harga > EMA200'})`;
+      }
+      if (cfg.poSpikeFilter && isRecentSpikeAt(lastBarIdx, 2)) {
+        const zVal = lastBarIdx >= 0 ? spikeArr[lastBarIdx].z : 0;
+        return `SPIKE GUARD · volatilitas ${zVal.toFixed(1)}x ATR (> ${spikeMaxZ.toFixed(1)}x)`;
+      }
+      if (cfg.poNewsGuard && isNyNewsWindow(lastT)) {
+        return `NEWS GUARD · jendela rilis ${isNyNewsWindow(lastT)}`;
       }
       if (rc.cisdTried) return 'CISD order skipped (risk % / min TP1 R)';
       return 'waiting T-Spot retrace';
@@ -1929,13 +1996,19 @@
 
     let expTxt = '–', expTone = 'muted';
     const expE = poNowExpT(seqOrder);
+    const setupE = poDispRec && poDispRec.maxPhase >= 3
+      ? poOrdValidUntil(poDispRec, poDispRec.maxPhase >= 4 ? 'C4' : 'C3', lastT)
+      : NaN;
     if (Number.isFinite(expE)) {
       const expL = Math.max(expE - nowMs, 0);
       expTxt = `${formatTzTime(expE, 'HH:mm:ss', cfg.poTz)}${expL > 0 ? `  ⏱ ${fmtDur(expL)}` : '  expired'}`;
       expTone = expL > 0 && expL > chartMs * 2 ? 'accent' : 'bear';
-    } else if (poDispRec && !seqOrder && poDispRec.maxPhase >= 3) {
-      const setupE = poOrdValidUntil(poDispRec, poDispRec.maxPhase >= 4 ? 'C4' : 'C3', lastT);
-      expTxt = `setup until ${formatTzTime(setupE, 'HH:mm', cfg.poTz)}`;
+    } else if (Number.isFinite(setupE)) {
+      const setL = Math.max(setupE - nowMs, 0);
+      expTxt = `setup until ${formatTzTime(setupE, 'HH:mm', cfg.poTz)}${setL > 0 ? `  ⏱ ${fmtDur(setL)}` : '  expired'}`;
+      expTone = setL > 0 ? 'muted' : 'bear';
+    } else if (poSrcOk && Number.isFinite(srcTimer.closeT)) {
+      expTxt = `fase close ${formatTzTime(srcTimer.closeT, 'HH:mm', cfg.poTz)}${srcTimer.remTxt ? `  ⏱ ${srcTimer.remTxt}` : ''}`;
     }
 
     const lcTxt = lastClosedOrder
@@ -1946,11 +2019,149 @@
       ? `${stats.closedN} closed · SL ${stats.slN} BE ${stats.beN} TP2 ${stats.tp2N} · TP1 ${stats.tp1Rate}% · ${stats.netR.toFixed(2)}R`
       : '–';
 
+    // Spike & News telemetry
+    const curSpikeZ = lastBarIdx >= 0 ? spikeArr[lastBarIdx].z : 0;
+    let recentMaxZ = 0;
+    for (let k = 0; k < 3; k++) {
+      const idx = lastBarIdx - k;
+      if (idx >= 0 && idx < spikeArr.length) recentMaxZ = Math.max(recentMaxZ, spikeArr[idx].z);
+    }
+    const recentSpike = isRecentSpikeAt(lastBarIdx, 2);
+    const spikeWarning = recentMaxZ >= spikeMaxZ;
+    const nyNewsWindow = isNyNewsWindow(nowMs) || isNyNewsWindow(lastT);
+    const spikeBlocked = Boolean((cfg.poSpikeFilter && recentSpike) || (cfg.poNewsGuard && nyNewsWindow));
+    const spikeStatus = {
+      curZ: Number(curSpikeZ.toFixed(2)),
+      recentMaxZ: Number(recentMaxZ.toFixed(2)),
+      maxZ: spikeMaxZ,
+      filterOn: Boolean(cfg.poSpikeFilter),
+      newsGuardOn: Boolean(cfg.poNewsGuard),
+      isSpike: recentSpike,
+      spikeWarning,
+      newsWindow: nyNewsWindow,
+      blocked: spikeBlocked
+    };
+
     // Checklist rows
     const c2Ok = poDisp.side !== 0 && (poDisp.phase >= 3 || poDisp.closedIn);
     const cisdOk = Boolean(poDispRec && !Number.isNaN(poDispRec.cisdBar));
+    const cisdIntact = Boolean(cisdOk && !Number.isFinite(poDispRec.cisdBrokeT));
     const smtOk4 = poSmtLanes[3] && poSmtLanes[3].active;
     const smtOk6 = poSmtLanes[5] && poSmtLanes[5].active;
+
+    // Setup Quality / Anti-Fake Evaluation
+    const qRec = (foreign && activeOrder)
+      ? (poRecs.find(r => r.side === activeOrder.side && r.c2StartBar === activeOrder.c2Bar) || poDispRec)
+      : poDispRec;
+    const qc2Ok = Boolean(qRec && (qRec.maxPhase >= 3 || (qRec === poDispRec && c2Ok)));
+    const qcisdIntact = Boolean(qRec && !Number.isNaN(qRec.cisdBar) && !Number.isFinite(qRec.cisdBrokeT));
+    const qSide = displayOrder ? displayOrder.side : (qRec ? qRec.side : 0);
+    const spotOk = Boolean(qRec && poSpotOk(qRec));
+    const hasSmtOrPsp = Boolean(qRec && (qRec.smt || qRec.psp));
+    const hasSsmtAlign = Boolean(cfg.poSsmtOn && qSide !== 0 && poSsmtDir === qSide);
+    const smtScore = (qRec && qRec.smt && qRec.psp) || hasSsmtAlign ? 20 : hasSmtOrPsp ? 12 : 0;
+    const trendAligned = qSide !== 0 ? poTrendOk(qSide, lastBarIdx) : true;
+    const counterTrend = qSide !== 0 && !trendAligned;
+    const spikeClean = !recentSpike && !nyNewsWindow;
+    const qScore = Math.min(100,
+      (qc2Ok ? 20 : 0) +
+      (qcisdIntact ? 20 : 0) +
+      (spotOk ? 15 : 0) +
+      smtScore +
+      (trendAligned ? 15 : 0) +
+      (spikeClean ? 10 : 0)
+    );
+    const qReasons = [];
+    if (qc2Ok) qReasons.push('C2✓');
+    if (qcisdIntact) qReasons.push('CISD✓');
+    else if (qRec && Number.isFinite(qRec.cisdBrokeT)) qReasons.push('CISD✗ patah');
+    if (hasSmtOrPsp) qReasons.push(`${qRec.smt ? 'SMT' : ''}${qRec.smt && qRec.psp ? '+' : ''}${qRec.psp ? 'PSP' : ''}✓`);
+    else if (poConfData && qRec) qReasons.push('No SMT/PSP');
+    if (cfg.poTrendFilter === 'EMA200') qReasons.push(counterTrend ? 'Counter EMA200✗' : 'EMA200✓');
+    if (displayOrder && displayOrder.status === 2) qReasons.push('TP1✓ Runner BE');
+    if (recentSpike || spikeWarning) qReasons.push(`Spike ${recentMaxZ.toFixed(1)}x ATR`);
+    if (nyNewsWindow) qReasons.push(nyNewsWindow);
+
+    const hasLiveSeqOrd = Boolean(seqOrder && (seqOrder.status === 0 || seqOrder.status === 1 || seqOrder.status === 2));
+    const hasLiveDispOrd = Boolean(displayOrder && (displayOrder.status === 0 || displayOrder.status === 1 || displayOrder.status === 2));
+    let qTier = 'WAIT', qBadge = '⏳ MENUNGGU KONFIRMASI', qTone = 'muted', qNoFake = false;
+    if (!poSrcOk || (!qRec && !displayOrder)) {
+      qTier = 'WAIT';
+      qBadge = '⏳ MENUNGGU FASE';
+    } else if (spikeBlocked || (spikeWarning && !hasLiveDispOrd)) {
+      qTier = 'SPIKE_GUARD';
+      qBadge = '⚡ SPIKE / NEWS GUARD';
+      qTone = 'bear';
+    } else if (counterTrend || (!hasLiveDispOrd && qRec && Number.isFinite(qRec.cisdBrokeT))) {
+      qTier = 'FAKE_RISK';
+      qBadge = '⚠ RISIKO FAKE';
+      qTone = 'bear';
+    } else if ((hasLiveSeqOrd || hasLiveDispOrd) && qScore >= 75 && qc2Ok && qcisdIntact && trendAligned && (hasSmtOrPsp || hasSsmtAlign)) {
+      qTier = 'STRONG';
+      qBadge = foreign ? '🛡 KUAT · AKTIF' : '🛡 KUAT · NO FAKE';
+      qTone = 'bull';
+      qNoFake = true;
+    } else if ((hasLiveDispOrd && qcisdIntact && trendAligned && qScore >= 55) || (qScore >= 70 && qc2Ok && qcisdIntact && trendAligned && spotOk)) {
+      qTier = 'VALID';
+      qBadge = foreign ? '✅ VALID · AKTIF' : '✅ VALID · NO FAKE';
+      qTone = 'accent';
+      qNoFake = true;
+    } else if (foreign && activeOrder && activeOrder.status >= 0) {
+      qTier = 'VALID';
+      qBadge = '✅ AKTIF (SEQ LAMA)';
+      qTone = 'accent';
+      qNoFake = !counterTrend;
+    }
+
+    const setupQuality = {
+      tier: qTier,
+      badge: qBadge,
+      tone: qTone,
+      score: qScore,
+      noFake: qNoFake,
+      reasons: qReasons,
+      checks: { c2Ok: qc2Ok, cisdIntact: qcisdIntact, spotOk, hasSmtOrPsp, trendAligned, spikeClean }
+    };
+
+    const dispExpE = poNowExpT(displayOrder);
+    const cardExpT = Number.isFinite(dispExpE)
+      ? dispExpE
+      : Number.isFinite(setupE)
+      ? setupE
+      : (poSrcOk && Number.isFinite(srcTimer.closeT) ? srcTimer.closeT : NaN);
+    const cardExpKind = Number.isFinite(dispExpE)
+      ? (displayOrder && displayOrder.status === 0 ? 'LIMIT EXP' : 'LIVE EXP')
+      : Number.isFinite(setupE)
+      ? 'SETUP EXP'
+      : 'FASE CLOSE';
+    const cardExpRemMs = Number.isFinite(cardExpT) ? Math.max(cardExpT - nowMs, 0) : NaN;
+    const cardRisk = displayOrder ? Math.abs(displayOrder.entry - displayOrder.sl) : NaN;
+    const cardSummary = {
+      side: qSide,
+      sideText: qSide === 1 ? 'BUY' : qSide === -1 ? 'SELL' : 'NEUTRAL',
+      kind: displayOrder ? displayOrder.kind : (poDispRec ? `C${poLivePhase}` : 'C1'),
+      hasOrder: Boolean(displayOrder),
+      isLiveOrder: hasLiveDispOrd,
+      foreign,
+      statusCode: displayOrder ? displayOrder.status : null,
+      statusText: displayOrder ? poOrdStatusTxt(displayOrder) : poWhyNoOrder(poDispRec),
+      entry: displayOrder ? displayOrder.entry : NaN,
+      sl: displayOrder ? displayOrder.sl : NaN,
+      tp1: displayOrder ? displayOrder.tp1 : NaN,
+      tp2: displayOrder ? displayOrder.tp2 : NaN,
+      rr1: Number.isFinite(cardRisk) && cardRisk > 0 ? Math.abs(displayOrder.tp1 - displayOrder.entry) / cardRisk : NaN,
+      rr2: Number.isFinite(cardRisk) && cardRisk > 0 ? Math.abs(displayOrder.tp2 - displayOrder.entry) / cardRisk : NaN,
+      expTime: cardExpT,
+      expKind: cardExpKind,
+      expClock: Number.isFinite(cardExpT) ? formatTzTime(cardExpT, 'dd/MM HH:mm', cfg.poTz) : '–',
+      expRemMs: cardExpRemMs,
+      expRemTxt: Number.isFinite(cardExpRemMs) ? fmtDur(cardExpRemMs) : '–',
+      isExpired: Number.isFinite(cardExpT) && cardExpT <= nowMs,
+      phaseText: poPending ? 'xC2 · MANIP' : poDispRec ? `${qSide === 1 ? '▲' : '▼'} C${poLivePhase}` : 'C1 · ACC',
+      quality: setupQuality,
+      spike: spikeStatus
+    };
+
     const checklist = [
       { label: 'Bias', value: `${biasTxt} Bias`, tone: 'accent' },
       { label: 'Model', value: `${srcTfStr} → ${chartTfStr}`, tone: 'muted' },
@@ -1958,6 +2169,7 @@
       { label: 'SMT', value: !cfg.po3ShowSmt ? 'off' : (poSmtDirLive === 0 || poSmtLaneLive === 0) ? 'none live' : `${poSmtDirLive === 1 ? 'Bullish ' : 'Bearish '}${fmtTf(poSmtLanes[poSmtLaneLive - 1].tf)}`, tone: poSmtDirLive === 1 ? 'bull' : poSmtDirLive === -1 ? 'bear' : 'muted' },
       { label: 'SSMT', value: !cfg.poSsmtOn ? 'off' : !(smtOk4 || smtOk6) ? 'needs 90m / 6H' : poSsmtDir === 1 ? 'Bullish' : poSsmtDir === -1 ? 'Bearish' : 'none live', tone: poSsmtDir === 1 ? 'bull' : poSsmtDir === -1 ? 'bear' : 'muted' },
       { label: 'PSP', value: poDispPsp ? 'C2 is PSP' : '–', tone: poDispPsp ? 'accent' : 'muted' },
+      { label: 'Spike / News', value: spikeBlocked ? 'BLOCKED' : nyNewsWindow ? nyNewsWindow : `${curSpikeZ.toFixed(1)}x ATR (${cfg.poSpikeFilter ? 'Guard ON' : 'OFF'})`, tone: spikeBlocked || spikeWarning ? 'bear' : 'bull' },
       { label: 'Sequence', value: phaseLabel, tone: phaseTone }
     ];
 
@@ -2066,6 +2278,9 @@
       alertLog,
       peerStatus,
       ema200: ema200Arr,
+      spikeStatus,
+      setupQuality,
+      cardSummary,
       levels: {
         pdh: poPdh, pdhT: poPdhT,
         pdl: poPdl, pdlT: poPdlT,
@@ -2096,6 +2311,7 @@
       checklist,
       signalPanel: {
         action: actInfo,
+        quality: { text: `${setupQuality.badge} (${setupQuality.score}/100)`, tone: setupQuality.tone },
         phase: { text: `${poPending ? 'xC2 · MANIP' : poDispRec ? arrow + poPhaseTag('C' + poLivePhase) : 'C1 · ACC'}${remStr}`, tone: poDispRec ? dTone : 'muted' },
         cisd: { text: cisdTxt, tone: cisdTone },
         c3Spot: c3Line,
@@ -2131,6 +2347,8 @@
     poHtfSpan,
     computeAtr14,
     computeEma,
+    isNyNewsWindow,
+    computeSpikeProfile,
     analyze
   };
 }));

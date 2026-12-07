@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const Engine = require('../po3-engine.js');
 const Stats = require('../po3-stats.js');
+const Macro = require('../po3-macro.js');
 const { TradeDesk } = require('../trade-desk.js');
 
 // Helper: construct deterministic 5m bars aligned to NY-anchored 90m buckets (18:00 NY = 22:00 UTC in EDT / 23:00 UTC in EST)
@@ -272,7 +273,107 @@ function testInstitutionalTrendCalibration() {
   const counterBuys = filteredRes.poTrades.filter(t => t.side === 1);
   assert.equal(counterBuys.length, 0, 'EMA200 trend filter must block counter-trend BUY when price < EMA200');
   assert.ok(Array.isArray(filteredRes.ema200) && filteredRes.ema200.length === barsDown.length);
+  assert.equal(filteredRes.setupQuality.tier, 'FAKE_RISK', 'Counter-trend Po3 setup must classify as FAKE_RISK');
+  assert.equal(filteredRes.setupQuality.noFake, false);
+  assert.ok(filteredRes.cardSummary && typeof filteredRes.cardSummary.expClock === 'string');
   console.log('✓ testInstitutionalTrendCalibration passed');
+}
+
+function testSpikeAndNewsGuardAndSetupQuality() {
+  // 08:30 EDT = 12:30 UTC on Wednesday Jul 15, 2026
+  const cpiTime = Date.UTC(2026, 6, 15, 12, 30, 0);
+  assert.ok(Engine.isNyNewsWindow(cpiTime).includes('08:30 NY'), 'Expected NY 08:30 macro release window');
+  // Saturday 08:30 NY must return null
+  const satTime = Date.UTC(2026, 6, 18, 12, 30, 0);
+  assert.equal(Engine.isNyNewsWindow(satTime), null);
+
+  // Build steady bars then a huge 5x ATR spike bar
+  const bars = [];
+  const t0 = Date.UTC(2026, 6, 15, 22, 0, 0);
+  for (let i = 0; i < 30; i++) {
+    bars.push(makeBar(t0 + i * 300000, 100, 101, 99, 100.2));
+  }
+  bars.push(makeBar(t0 + 30 * 300000, 100, 114, 98, 113)); // 16pt spike vs ~2pt ATR = ~8x ATR!
+  const atr = Engine.computeAtr14(bars);
+  const spProfile = Engine.computeSpikeProfile(bars, atr, 3.0);
+  assert.equal(spProfile[spProfile.length - 1].isSpike, true, 'Spike detector must flag extreme volatility bar');
+
+  const res = Engine.analyze({
+    bars,
+    peers: [],
+    assetClass: 'crypto',
+    chartTf: '5m',
+    settings: { ...Engine.DEFAULT_SETTINGS, poSpikeFilter: true, poSpikeMaxZ: 3.0 },
+    lastBarConfirmed: true,
+    nowMs: bars[bars.length - 1].t
+  });
+  assert.equal(res.spikeStatus.isSpike, true);
+  assert.equal(res.spikeStatus.blocked, true);
+  assert.ok(res.setupQuality.score >= 0 && res.setupQuality.score <= 100);
+  console.log('✓ testSpikeAndNewsGuardAndSetupQuality passed (Spike Z:', res.spikeStatus.curZ + 'x ATR)');
+}
+
+function testMacroSentimentAndCorrelations() {
+  const t0 = Date.UTC(2026, 10, 2, 0, 0, 0);
+  const dxyBars = [];
+  const goldBars = [];
+  const btcBars = [];
+  const ndxBars = [];
+
+  for (let i = 0; i < 30; i++) {
+    const t = t0 + i * 3600000;
+    const step = (i % 2 === 0 ? 1 : -0.6) * 0.005 * (i + 1);
+    const dxyC = 104 * Math.exp(step);
+    const goldC = 2700 * Math.exp(-step * 1.4); // strong inverse correlation with DXY
+    const ndxC = 20500 * Math.exp(Math.sin(i * 0.5) * 0.012);
+    const btcC = 92000 * Math.exp(Math.cos(i * 0.7) * 0.002); // orthogonal/decoupled from Nasdaq sin()
+    dxyBars.push({ t, c: dxyC });
+    goldBars.push({ t, c: goldC });
+    ndxBars.push({ t, c: ndxC });
+    btcBars.push({ t, c: btcC });
+  }
+
+  const goldDxy = Macro.computeRollingCorrAndBeta(goldBars, dxyBars, 24);
+  assert.ok(goldDxy.available && goldDxy.corr < -0.9, `Expected strong negative Gold-DXY corr, got ${goldDxy.corr}`);
+
+  const newsRes = Macro.classifyNewsItems([
+    { title: 'Anthropic valuation surges ahead of rumored AI IPO', source: 'Reuters' },
+    { title: 'Fed signals dovish rate cut as Treasury yield drops sharply', source: 'Bloomberg' },
+    { title: 'Gold rebounds as US Dollar weakness accelerates', source: 'Kitco' }
+  ]);
+  assert.equal(newsRes.summary.aiIpoCount, 1);
+  assert.equal(newsRes.items[0].category, 'AI/IPO');
+  assert.equal(newsRes.items[0].isShock, false, 'Benign Anthropic IPO article without shock words must not force SHOCK flag');
+  assert.ok(newsRes.summary.bullishCount >= 2);
+
+  // Decoupling clamp test: Nasdaq rallies +1.2% with Anthropic IPO buzz while r_ndx is low (0.10)
+  const aiDecoupled = Macro.evaluateAnthropicAndAiCatalyst({
+    nasdaqChgPct: 1.25,
+    corrNasdaq: 0.10,
+    betaNasdaq: 1.8,
+    aiIpoCount: 1,
+    fngValue: 55
+  });
+  assert.equal(aiDecoupled.decoupled, true);
+  assert.equal(aiDecoupled.effectiveBeta, 0);
+  assert.equal(aiDecoupled.regime, 'IPO_ROTATION');
+
+  const macro = Macro.evaluateMacroSentiment({
+    sourceMode: 'backend',
+    indicators: {
+      dxy: { available: true, price: 103.5, chgPct: -0.45, history: dxyBars },
+      us10y: { available: true, price: 4.18, chgBps: -6.2, chgPct: -1.46, history: [] },
+      vix: { available: true, price: 16.5, chgPct: -3.1 },
+      nasdaq: { available: true, price: 20700, chgPct: 0.9, history: ndxBars },
+      fng: { available: true, value: 58, label: 'Greed', delta: 4 },
+      cryptoGlobal: { available: true, totalMcapChgPct: 1.6, btcDom: 57.5 }
+    },
+    assetSeries: { XAUUSD: goldBars, BTCUSDT: btcBars },
+    news: newsRes.items
+  });
+  assert.equal(macro.regime.key, 'RISK_ON');
+  assert.equal(macro.assetBias.XAUUSD.biasDir, 1, 'Weak DXY + falling yield must produce bullish macro tailwind for Gold');
+  console.log('✓ testMacroSentimentAndCorrelations passed (Gold-DXY r:', goldDxy.corr + ', Regime:', macro.regime.key + ')');
 }
 
 testTimeframeAndBuckets();
@@ -281,4 +382,6 @@ testSyntheticBullishPo3AndOrderLifecycle();
 testInstitutionalTrendCalibration();
 testTradeDeskExecution();
 testStatisticalAuditAndReadiness();
+testSpikeAndNewsGuardAndSetupQuality();
+testMacroSentimentAndCorrelations();
 console.log('ALL TESTS PASSED');

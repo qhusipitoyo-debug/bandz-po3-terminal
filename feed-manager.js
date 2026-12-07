@@ -125,6 +125,8 @@
 
       this.quotes = {};
       this.bundles = {}; // keyed by `${symbol}:${tf}`
+      this.macroCache = null;
+      this.macroCacheTs = 0;
       this.activeSymbol = 'XAUUSD';
       this.activeTf = '5m';
 
@@ -862,6 +864,172 @@
         this.derivWs = null;
       }
       this.derivConnected = false;
+    }
+
+    async _fetch1hSeries(sym, hasProxy) {
+      const cacheKey = `${sym}:1h`;
+      const existing = this.bundles[cacheKey] && Array.isArray(this.bundles[cacheKey].bars) && this.bundles[cacheKey].bars.length >= 24
+        ? this.bundles[cacheKey].bars
+        : null;
+      if (existing) {
+        return existing.slice(-120).map(b => ({ t: b.t, c: b.c }));
+      }
+      if (sym === 'XAUUSD') {
+        if (hasProxy) {
+          try {
+            const r = await fetch('/api/candles?symbol=XAUUSD&interval=1h&limit=120', { cache: 'no-store' });
+            if (r.ok) {
+              const j = await r.json();
+              if (j && j.ok && Array.isArray(j.bars) && j.bars.length) {
+                return j.bars.map(b => ({ t: b.t, c: b.c }));
+              }
+            }
+          } catch (_) { /* fall through */ }
+        }
+        return null;
+      }
+      const spec = MARKETS[sym];
+      if (!spec || !spec.binanceSymbol) return null;
+      try {
+        const r = await fetch(`${BINANCE_REST}/klines?symbol=${spec.binanceSymbol}&interval=1h&limit=120`, { cache: 'no-store' });
+        if (!r.ok) return null;
+        const raw = await r.json();
+        return Array.isArray(raw) ? raw.map(row => ({ t: Number(row[0]), c: Number(row[4]) })) : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    /**
+     * Loads live macro indicators (DXY, US 10Y Yield, VIX, Nasdaq, Fear & Greed, CoinGecko Global)
+     * plus real news headlines and 1h asset return series for correlation calculation.
+     * Uses localhost /api/macro when available and CORS-safe public APIs in static mode.
+     */
+    async loadMacroData(force = false) {
+      const now = Date.now();
+      if (!force && this.macroCache && (now - this.macroCacheTs) < 90000) {
+        return this.macroCache;
+      }
+
+      const hasProxy = await this.detectBackendProxy();
+      const assetSyms = ['XAUUSD', 'PAXGUSDT', 'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT'];
+
+      let basePayload = null;
+      if (hasProxy) {
+        try {
+          const r = await fetch('/api/macro', { cache: 'no-store' });
+          if (r.ok) {
+            const j = await r.json();
+            if (j && j.ok) basePayload = j;
+          }
+        } catch (_) { /* fall back to static CORS */ }
+      }
+
+      if (!basePayload) {
+        // Static GitHub Pages CORS-verified fallback
+        const [rFng, rCg, rEurTk, rEurKl, rHn] = await Promise.allSettled([
+          fetch('https://api.alternative.me/fng/?limit=2', { cache: 'no-store' }).then(r => r.json()),
+          fetch('https://api.coingecko.com/api/v3/global', { cache: 'no-store' }).then(r => r.json()),
+          fetch(`${BINANCE_REST}/ticker/24hr?symbol=EURUSDT`, { cache: 'no-store' }).then(r => r.json()),
+          fetch(`${BINANCE_REST}/klines?symbol=EURUSDT&interval=1h&limit=120`, { cache: 'no-store' }).then(r => r.json()),
+          fetch('https://hn.algolia.com/api/v1/search_by_date?query=Anthropic%20OR%20IPO%20OR%20Fed%20OR%20bitcoin&tags=story&hitsPerPage=12', { cache: 'no-store' }).then(r => r.json())
+        ]);
+
+        let fng = { available: false, value: null, label: 'n/a', prevValue: null, delta: 0 };
+        if (rFng.status === 'fulfilled' && rFng.value && Array.isArray(rFng.value.data) && rFng.value.data.length) {
+          const cur = rFng.value.data[0];
+          const prv = rFng.value.data[1] || cur;
+          const v = Number(cur.value);
+          const pv = Number(prv.value);
+          if (Number.isFinite(v)) {
+            fng = {
+              available: true,
+              value: v,
+              label: cur.value_classification || 'n/a',
+              prevValue: Number.isFinite(pv) ? pv : v,
+              delta: Number.isFinite(pv) ? v - pv : 0
+            };
+          }
+        }
+
+        let cryptoGlobal = { available: false, totalMcapChgPct: null, btcDom: null };
+        if (rCg.status === 'fulfilled' && rCg.value && rCg.value.data) {
+          const d = rCg.value.data;
+          const chg = Number(d.market_cap_change_percentage_24h_usd);
+          const dom = Number(d.market_cap_percentage && d.market_cap_percentage.btc);
+          cryptoGlobal = {
+            available: Number.isFinite(chg),
+            totalMcapChgPct: Number.isFinite(chg) ? Number(chg.toFixed(2)) : null,
+            btcDom: Number.isFinite(dom) ? Number(dom.toFixed(2)) : null
+          };
+        }
+
+        let dxy = { symbol: 'EURUSD⁻¹', label: 'DXY Proxy (1/EUR)', available: false, isProxy: true, history: [] };
+        if (rEurTk.status === 'fulfilled' && rEurTk.value && Number(rEurTk.value.lastPrice) > 0) {
+          const eurPx = Number(rEurTk.value.lastPrice);
+          const eurChg = Number(rEurTk.value.priceChangePercent || 0);
+          const hist = (rEurKl.status === 'fulfilled' && Array.isArray(rEurKl.value))
+            ? rEurKl.value.map(row => ({ t: Number(row[0]), c: Number(row[4]) > 0 ? Number((100 / Number(row[4])).toFixed(4)) : 0 }))
+            : [];
+          dxy = {
+            symbol: 'EURUSDT⁻¹',
+            label: 'DXY Proxy (USD vs EUR)',
+            available: true,
+            isProxy: true,
+            price: Number((100 / eurPx).toFixed(2)),
+            chgPct: Number((-eurChg).toFixed(3)),
+            history: hist
+          };
+        }
+
+        const news = [];
+        if (rHn.status === 'fulfilled' && rHn.value && Array.isArray(rHn.value.hits)) {
+          for (const h of rHn.value.hits) {
+            if (h && h.title) {
+              news.push({
+                title: h.title,
+                link: h.url || `https://news.ycombinator.com/item?id=${h.objectID}`,
+                pubDate: h.created_at || '',
+                source: 'HN Algolia Live'
+              });
+            }
+          }
+        }
+
+        basePayload = {
+          sourceMode: 'static',
+          updatedAt: now,
+          indicators: {
+            dxy,
+            us10y: { symbol: '^TNX', label: 'US 10Y Yield', available: false, reason: 'Butuh proxy /api/macro (Yahoo)', history: [] },
+            vix: { symbol: '^VIX', label: 'VIX Volatility', available: false, reason: 'Butuh proxy /api/macro (Yahoo)', history: [] },
+            nasdaq: { symbol: '^IXIC', label: 'Nasdaq Composite', available: false, reason: 'Butuh proxy /api/macro (Yahoo)', history: [] },
+            spx: { symbol: '^GSPC', label: 'S&P 500', available: false, history: [] },
+            fng,
+            cryptoGlobal
+          },
+          news
+        };
+      }
+
+      // Attach live 1h closing series for rolling correlation computation
+      const seriesResults = await Promise.allSettled(assetSyms.map(s => this._fetch1hSeries(s, hasProxy)));
+      const assetSeries = {};
+      assetSyms.forEach((s, idx) => {
+        const res = seriesResults[idx];
+        if (res.status === 'fulfilled' && Array.isArray(res.value) && res.value.length) {
+          assetSeries[s] = res.value;
+        }
+      });
+      // For XAUUSD in static mode, gold return series matches PAXGUSDT (tokenized physical gold)
+      if (!assetSeries.XAUUSD && assetSeries.PAXGUSDT) {
+        assetSeries.XAUUSD = assetSeries.PAXGUSDT;
+      }
+
+      basePayload.assetSeries = assetSeries;
+      this.macroCache = basePayload;
+      this.macroCacheTs = Date.now();
+      return basePayload;
     }
 
     _emitStatus(customNote) {
