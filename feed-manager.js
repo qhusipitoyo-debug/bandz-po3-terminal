@@ -279,6 +279,12 @@
 
     _applyQuote(sym, q) {
       if (!q || !Number.isFinite(Number(q.price))) return;
+      // Deriv mode: while connected, Deriv WS owns the active symbol's quote —
+      // never overwrite it with a Binance ticker / Gold-API price from another venue
+      if (this.provider === 'deriv' && this.derivConnected && sym === this.activeSymbol) {
+        const spec = MARKETS[sym];
+        if (spec && spec.derivSymbol) return;
+      }
       const prev = this.quotes[sym] ? this.quotes[sym].price : Number(q.price);
       const next = {
         ...this.quotes[sym],
@@ -640,6 +646,9 @@
     }
 
     _ingestWsKline(sym, bar, isClosed) {
+      // Deriv mode: the active bundle is sourced from Deriv candles —
+      // never mix Binance klines into it (switching back reloads a clean bundle)
+      if (this.provider === 'deriv' && this.derivConnected) return;
       const key = `${this.activeSymbol}:${this.activeTf}`;
       const bnd = this.bundles[key];
       if (!bnd) return;
@@ -773,7 +782,9 @@
         ws.onclose = () => {
           clearTimeout(timeoutId);
           this.derivConnected = false;
-          this._emitStatus();
+          this._emitStatus('Deriv WS terputus — resync bundle dari Auto Feed');
+          // Resync so the bundle never keeps a half-Deriv / half-Binance mix
+          if (this.provider === 'deriv') this.loadBundle(this.activeSymbol, this.activeTf, true);
         };
       } catch (e) {
         clearTimeout(timeoutId);

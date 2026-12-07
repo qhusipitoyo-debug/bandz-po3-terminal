@@ -204,6 +204,21 @@
           <label class="pine-toggle"><input type="checkbox" data-cfg="poPspOnly"> Only PSP Sequences</label>
           <label class="pine-toggle"><input type="checkbox" data-cfg="poSpikeFilter"> 🛡️ Filter Spike Volatilitas</label>
           <label class="pine-toggle"><input type="checkbox" data-cfg="poNewsGuard"> 📰 News Guard (08:30 / 14:00 NY)</label>
+          <label class="pine-toggle"><input type="checkbox" data-cfg="poCoAuto"> 🗂 Auto Session Open per Aset (crypto/fx/com)</label>
+        </div>
+
+        <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; align-items:center;">
+          <b style="font:700 11.5px Manrope; color:var(--muted);">Custom Session Opens (NY · aktif bila Auto OFF):</b>
+          <span class="pine-toggle"><input type="checkbox" data-cfg="poCo1On"> #1</span>
+          <input type="text" data-cfg="poCo1" class="ctrl-input mono" style="width:92px;" value="0000-0001" title="Format HHMM-HHMM (waktu New York)">
+          <span class="pine-toggle"><input type="checkbox" data-cfg="poCo2On"> #2</span>
+          <input type="text" data-cfg="poCo2" class="ctrl-input mono" style="width:92px;" value="0830-0831" title="Format HHMM-HHMM (waktu New York)">
+          <span class="pine-toggle"><input type="checkbox" data-cfg="poCo3On"> #3</span>
+          <input type="text" data-cfg="poCo3" class="ctrl-input mono" style="width:92px;" value="0930-0931" title="Format HHMM-HHMM (waktu New York)">
+          <span class="pine-toggle"><input type="checkbox" data-cfg="poCo4On"> #4</span>
+          <input type="text" data-cfg="poCo4" class="ctrl-input mono" style="width:92px;" value="1000-1001" title="Format HHMM-HHMM (waktu New York)">
+          <span class="pine-toggle"><input type="checkbox" data-cfg="poCo5On"> #5</span>
+          <input type="text" data-cfg="poCo5" class="ctrl-input mono" style="width:92px;" value="1330-1331" title="Format HHMM-HHMM (waktu New York)">
         </div>
       </div>
     </div>
@@ -429,7 +444,7 @@
     <div class="panel-box" style="margin-top:18px;" id="statsAuditPanel">
       <div class="panel-header">
         <div>
-          <div class="eyebrow">Validasi Kuantitatif (Walk-Forward 70% In-Sample / 30% Out-of-Sample)</div>
+          <div class="eyebrow">Validasi Kuantitatif (Holdout Kronologis 70% In-Sample / 30% Out-of-Sample)</div>
           <h3>📊 Uji Statistik Winrate &amp; Kelayakan Real Trading</h3>
           <p>Menguji performa historis mendalam (hingga 6.000 bar/aset) dengan 95% Wilson Confidence Interval, Binomial p-value vs Breakeven, Drawdown, dan konsistensi OOS.</p>
         </div>

@@ -241,23 +241,26 @@ function testStatisticalAuditAndReadiness() {
 
 function testInstitutionalTrendCalibration() {
   const t0 = Date.UTC(2026, 6, 15, 22, 0, 0);
-  // Build downtrend warmup (1200 -> 1005) then bullish sweep C2/C3 BELOW EMA200 so EMA200 blocks counter-trend BUY
+  // Long downtrend warmup (1200 -> 1010 over 180 bars) so EMA(200) finishes its SMA seed
+  // well above the later Po3 sweep, then bullish sweep C2/C3 BELOW EMA200 so EMA200 blocks counter-trend BUY
   const barsDown = [], peersDown = [];
-  for (let i = 0; i < 18; i++) {
-    const px = 1200 - i * 10; // steady downtrend above current level so EMA200 stays > 1050
+  const WARMUP = 180;
+  for (let i = 0; i < WARMUP; i++) {
+    const px = 1200 - i * (190 / (WARMUP - 1)); // steady downtrend, EMA200 stays > 1050
     barsDown.push(makeBar(t0 + i * 300000, px + 2, px + 5, px - 5, px));
     peersDown.push(makeBar(t0 + i * 300000, px + 2, px + 5, px - 5, px));
   }
   // C1 range [1000..1030], C2 sweeps 997 & closes 1003, C3 triggers below EMA200 -> must be filtered!
-  for (let i = 18; i < 54; i++) {
+  for (let j = 0; j < 36; j++) {
+    const i = WARMUP + j;
     const t = t0 + i * 300000;
     let o = 1003, h = 1005, l = 1001, c = 1003.5;
-    if (i < 36) {
-      o = 1005; h = i === 22 ? 1030 : 1007; l = i === 25 ? 1000 : 1002; c = 1004.5;
-    } else if (i === 38) { o = 1002.5; h = 1003; l = 999; c = 999.5; }
-    else if (i === 39) { o = 999.5; h = 1000; l = 997; c = 998; }
-    else if (i === 40) { o = 998; h = 1004; l = 997.8; c = 1003.5; }
-    const pLow = i === 39 ? 1000.5 : l;
+    if (j < 18) {
+      o = 1005; h = j === 4 ? 1030 : 1007; l = j === 7 ? 1000 : 1002; c = 1004.5;
+    } else if (j === 20) { o = 1002.5; h = 1003; l = 999; c = 999.5; }
+    else if (j === 21) { o = 999.5; h = 1000; l = 997; c = 998; }
+    else if (j === 22) { o = 998; h = 1004; l = 997.8; c = 1003.5; }
+    const pLow = j === 21 ? 1000.5 : l;
     barsDown.push(makeBar(t, o, h, l, c));
     peersDown.push(makeBar(t, o, h, pLow, c));
   }
@@ -376,6 +379,36 @@ function testMacroSentimentAndCorrelations() {
   console.log('✓ testMacroSentimentAndCorrelations passed (Gold-DXY r:', goldDxy.corr + ', Regime:', macro.regime.key + ')');
 }
 
+function testAccuracyFixes() {
+  // EMA warmup: NaN until `len` bars, then SMA-seeded
+  const mkBars = n => Array.from({ length: n }, (_, i) => ({ t: i * 300000, tc: i * 300000 + 299999, o: 100, h: 101, l: 99, c: 100 + i * 0.01, v: 1 }));
+  const shortEma = Engine.computeEma(mkBars(150), 200);
+  assert.ok(shortEma.every(v => Number.isNaN(v)), 'EMA(200) must be NaN during warmup (no filter on short history)');
+  const longEma = Engine.computeEma(mkBars(250), 200);
+  assert.ok(Number.isNaN(longEma[198]) && Number.isFinite(longEma[199]), 'EMA(200) first value must appear at index len-1 (SMA seed)');
+  assert.ok(Number.isFinite(longEma[249]), 'EMA(200) must stay defined after warmup');
+
+  // Status-2 runner (TP1 banked, runner at BE) must be counted at p*rr1 R, not excluded
+  const m = Stats.computeTradeMetrics([
+    { side: 1, kind: 'C3', entry: 100, sl: 95, tp1: 110, tp2: 120, sigTime: 1000, status: 2 }
+  ], 50, 0);
+  assert.equal(m.n, 1, 'Status-2 runner must be included in the audit sample');
+  assert.equal(m.netR, 1, `Status-2 must book the secured TP1 half (1.0R), got ${m.netR}`);
+  assert.equal(m.runnerHits, 1, 'runnerHits must count status-2 trades');
+  assert.equal(m.wins, 1, 'Status-2 with positive R must count as a win');
+
+  // runAudit must drop a still-forming final candle (REST klines include the live bar)
+  const past = Date.now() - 41 * 300000;
+  const bars = Array.from({ length: 41 }, (_, i) => ({ t: past + i * 300000, tc: past + i * 300000 + 299999, o: 100, h: 101, l: 99, c: 100, v: 1 }));
+  bars[bars.length - 1].tc = Date.now() + 600000; // still forming
+  const audit = Stats.runAudit([{
+    symbol: 'TST', label: 'TST', assetClass: 'crypto', tf: '5m', mintick: 0.01, digits: 2, bars, peers: []
+  }], {});
+  assert.equal(audit.bySymbol[0].barsCount, 40, 'Forming last candle must be excluded from the audit');
+  assert.equal(audit.totalBars, 40, 'totalBars must exclude the forming candle');
+  console.log('✓ testAccuracyFixes passed (EMA warmup / runner@BE accounting / forming-bar drop)');
+}
+
 testTimeframeAndBuckets();
 testLastBarConfirmationAndFeedGuards();
 testSyntheticBullishPo3AndOrderLifecycle();
@@ -384,4 +417,5 @@ testTradeDeskExecution();
 testStatisticalAuditAndReadiness();
 testSpikeAndNewsGuardAndSetupQuality();
 testMacroSentimentAndCorrelations();
+testAccuracyFixes();
 console.log('ALL TESTS PASSED');

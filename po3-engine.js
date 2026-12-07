@@ -426,14 +426,19 @@
     return atr;
   }
 
+  // EMA with proper warmup: seeded with the SMA of the first `len` bars, NaN before that.
+  // poTrendOk treats NaN as "no filter yet", so short histories are never gated by a half-built EMA(200).
   function computeEma(bars, len) {
     const n = bars.length;
     const ema = new Array(n).fill(NaN);
-    if (n === 0 || len <= 0) return ema;
+    if (n === 0 || len <= 0 || n < len) return ema;
     const k = 2 / (len + 1);
-    let prev = bars[0].c;
-    for (let i = 0; i < n; i++) {
-      prev = i === 0 ? bars[0].c : bars[i].c * k + prev * (1 - k);
+    let sum = 0;
+    for (let i = 0; i < len; i++) sum += bars[i].c;
+    let prev = sum / len;
+    ema[len - 1] = prev;
+    for (let i = len; i < n; i++) {
+      prev = bars[i].c * k + prev * (1 - k);
       ema[i] = prev;
     }
     return ema;

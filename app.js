@@ -507,12 +507,15 @@
     // Fallback: populate from live C3 / C4 T-Spot zone + C2 Wick SL if available
     const rc = an.poDispRec;
     if (rc && Number.isFinite(rc.c2Wick)) {
+      const cfg = an.cfg;
       const zone = rc.maxPhase >= 4 && rc.zone4 ? rc.zone4 : rc.zone3;
       const entryPx = zone ? (rc.side === 1 ? zone.top : zone.bot) : an.lastPrice;
-      const slPx = rc.side === 1 ? rc.c2Wick - rc.c2Rng * 0.1 : rc.c2Wick + rc.c2Rng * 0.1;
+      // Respect the calibrated Pine inputs instead of hardcoded 10% / 2R / 4R
+      const slBuf = (Number.isFinite(cfg.poOrdSlBuf) ? cfg.poOrdSlBuf : 10) / 100;
+      const slPx = rc.side === 1 ? rc.c2Wick - rc.c2Rng * slBuf : rc.c2Wick + rc.c2Rng * slBuf;
       const risk = Math.abs(entryPx - slPx);
-      const tp1Px = entryPx + rc.side * risk * 2;
-      const tp2Px = entryPx + rc.side * risk * 4;
+      const tp1Px = entryPx + rc.side * risk * (Number.isFinite(cfg.poOrdTp1Rr) ? cfg.poOrdTp1Rr : 1.5);
+      const tp2Px = entryPx + rc.side * risk * (Number.isFinite(cfg.poOrdTp2Rr) ? cfg.poOrdTp2Rr : 3.5);
       $('#inEntry').value = round(entryPx);
       $('#inSl').value = round(slPx);
       $('#inTp1').value = round(tp1Px);
@@ -1146,7 +1149,7 @@
         col: full.maxDrawdownR <= 8 ? 'var(--aqua)' : 'var(--red)'
       },
       {
-        label: 'Walk-Forward (IS → OOS)',
+        label: 'Holdout IS → OOS (Kronologis)',
         val: `${inSample.netR >= 0 ? '+' : ''}${inSample.netR}R → ${outSample.netR >= 0 ? '+' : ''}${outSample.netR}R`,
         sub: `Sampel IS n=${inSample.n} · OOS n=${outSample.n}`,
         col: inSample.netR > 0 && outSample.netR > 0 ? 'var(--green)' : 'var(--amber)'
@@ -1180,7 +1183,7 @@
     $('#auditBySymbolWrap').innerHTML = `
       <table class="data-table mono">
         <thead>
-          <tr><th>Instrumen</th><th>Bars</th><th>Closed (n)</th><th>TP2 / TP1+BE / SL</th><th>Win Rate (95% CI)</th><th>PF</th><th>Expectancy</th><th>Net R</th><th>Max DD</th></tr>
+          <tr><th>Instrumen</th><th>Bars</th><th>Closed (n)</th><th>TP2 / BE / SL / Rnr@BE</th><th>Win Rate (95% CI)</th><th>PF</th><th>Expectancy</th><th>Net R</th><th>Max DD</th></tr>
         </thead>
         <tbody>
           ${bySymbol.map(s => `
@@ -1188,7 +1191,7 @@
               <td><b>${esc(s.label)}</b></td>
               <td>${s.barsCount}</td>
               <td><b>n=${s.n}</b> <small style="color:var(--muted);">(${s.openRun} open)</small></td>
-              <td><span style="color:var(--green);">${s.tp2Hits}</span> / <span style="color:var(--aqua);">${s.beHits}</span> / <span style="color:var(--red);">${s.slHits}</span></td>
+              <td><span style="color:var(--green);">${s.tp2Hits}</span> / <span style="color:var(--aqua);">${s.beHits}</span> / <span style="color:var(--red);">${s.slHits}</span> / <span style="color:var(--aqua);">${s.runnerHits || 0}</span></td>
               <td><b>${s.winRate}%</b> <small style="color:var(--muted);">[${s.ci95.low}–${s.ci95.high}%]</small></td>
               <td style="color:${s.profitFactor >= 1.25 ? 'var(--green)' : s.profitFactor >= 1 ? 'var(--amber)' : 'var(--red)'};">${s.profitFactor.toFixed(2)}</td>
               <td style="color:${s.expectancyR >= 0 ? 'var(--green)' : 'var(--red)'};">${s.expectancyR >= 0 ? '+' : ''}${s.expectancyR.toFixed(2)}R</td>

@@ -1,6 +1,6 @@
 /**
  * Bandz Po3 Profiler — Statistical Win-Rate & Real-Trading Readiness Engine
- * Performs Walk-Forward (70% In-Sample / 30% Out-of-Sample) validation,
+ * Performs Chronological Holdout (70% In-Sample / 30% Out-of-Sample) validation,
  * Wilson 95% Confidence Intervals, Exact Binomial p-value vs Breakeven Win Rate,
  * Van Tharp SQN, Drawdown / Loss Streak analysis, and Multi-Calibration comparison.
  */
@@ -75,6 +75,8 @@
     const p = Math.max(0, Math.min(1, partialPct / 100));
     let rawR = 0;
     if (trade.status === -1) rawR = -1.0;
+    // Status 2 = TP1 banked + runner still open at BE: book the secured TP1 half, runner worth 0R
+    else if (trade.status === 2) rawR = p * rr1;
     else if (trade.status === 4) rawR = p * rr1;
     else if (trade.status === 3) rawR = p * rr1 + (1 - p) * rr2;
     return rawR - feeR;
@@ -85,7 +87,7 @@
     const n = sorted.length;
     if (n === 0) {
       return {
-        n: 0, wins: 0, tp2Hits: 0, beHits: 0, slHits: 0, tp1Hits: 0,
+        n: 0, wins: 0, tp2Hits: 0, beHits: 0, slHits: 0, tp1Hits: 0, runnerHits: 0,
         winRate: 0, tp2Rate: 0, tp1Rate: 0,
         ci95: { low: 0, high: 0, margin: 0 },
         grossWinR: 0, grossLossR: 0, netR: 0,
@@ -96,7 +98,7 @@
       };
     }
 
-    let wins = 0, tp2Hits = 0, beHits = 0, slHits = 0, tp1Hits = 0;
+    let wins = 0, tp2Hits = 0, beHits = 0, slHits = 0, tp1Hits = 0, runnerHits = 0;
     let grossWinR = 0, grossLossR = 0, netR = 0;
     let curEq = 0, peakEq = 0, maxDrawdownR = 0;
     let curLossStreak = 0, maxLossStreak = 0;
@@ -122,6 +124,7 @@
         curLossStreak = 0;
         if (t.status === 3) { tp2Hits += 1; tp1Hits += 1; }
         else if (t.status === 4) { beHits += 1; tp1Hits += 1; }
+        else if (t.status === 2) { runnerHits += 1; tp1Hits += 1; }
       }
 
       if (r > 0) {
@@ -170,6 +173,7 @@
       beHits,
       slHits,
       tp1Hits,
+      runnerHits,
       winRate: round(winRate, 1),
       tp2Rate: round((tp2Hits / n) * 100, 1),
       tp1Rate: round((tp1Hits / n) * 100, 1),
@@ -229,7 +233,7 @@
       },
       {
         id: 'wf_cons',
-        name: 'Konsistensi Walk-Forward (IS → OOS)',
+        name: 'Konsistensi Holdout Kronologis (IS → OOS)',
         target: 'IS Net R > 0 & OOS Net R > 0',
         actual: `IS ${inSample.netR >= 0 ? '+' : ''}${inSample.netR}R → OOS ${outSample.netR >= 0 ? '+' : ''}${outSample.netR}R`,
         passed: inSample.netR > 0 && outSample.netR > 0,
@@ -286,34 +290,41 @@
 
     for (const ds of datasets) {
       if (!ds || !Array.isArray(ds.bars) || ds.bars.length < 30) continue;
-      totalBars += ds.bars.length;
+      // Drop the still-forming final candle: REST klines always include the live, unclosed bar
+      let bars = ds.bars;
+      const lastBar = bars[bars.length - 1];
+      if (lastBar && Number.isFinite(lastBar.tc) && lastBar.tc > Date.now()) {
+        bars = bars.slice(0, -1);
+      }
+      if (bars.length < 30) continue;
+      totalBars += bars.length;
       const res = Engine.analyze({
-        bars: ds.bars,
+        bars,
         peers: ds.peers || [],
         assetClass: ds.assetClass || 'crypto',
         chartTf: ds.tf || '5m',
         settings: { ...cfg, mintick: ds.mintick || 0.01, digits: ds.digits ?? 2 },
         lastBarConfirmed: true,
-        nowMs: ds.bars[ds.bars.length - 1].t
+        nowMs: bars[bars.length - 1].t
       });
 
       const closed = res.poTrades
-        .filter(t => t.status === 3 || t.status === 4 || t.status === -1)
+        .filter(t => t.status === 3 || t.status === 4 || t.status === -1 || t.status === 2)
         .map(t => ({ ...t, symbol: ds.symbol, label: ds.label || ds.symbol }));
-      const openRun = res.poTrades.filter(t => t.status >= 0 && t.status <= 2).length;
+      const openRun = res.poTrades.filter(t => t.status === 0 || t.status === 1).length;
 
       allClosed.push(...closed);
       const m = computeTradeMetrics(closed, partialPct, feeR);
       bySymbol.push({
         symbol: ds.symbol,
         label: ds.label || ds.symbol,
-        barsCount: ds.bars.length,
+        barsCount: bars.length,
         openRun,
         ...m
       });
     }
 
-    // Chronological Walk-Forward 70% IS / 30% OOS across pooled trades
+    // Chronological Holdout 70% IS / 30% OOS across pooled trades
     allClosed.sort((a, b) => (a.sigTime || 0) - (b.sigTime || 0));
     const splitIdx = allClosed.length >= 4 ? Math.floor(allClosed.length * 0.7) : allClosed.length;
     const isTrades = allClosed.slice(0, splitIdx);
