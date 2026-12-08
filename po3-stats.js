@@ -326,7 +326,7 @@
     }
     if (indep) {
       if (!indep.independent) {
-        caveats.push(`Asumsi independensi trade terpenuhi: ${indep.overlapPct}% trade saling tumpang tindih (peak ${indep.maxConcurrent} posisi bersamaan) → Wilson CI & p-value binomial cenderung terlalu optimis.`);
+        caveats.push(`Asumsi independensi trade TIDAK terpenuhi: ${indep.overlapPct}% trade saling tumpang tindih (peak ${indep.maxConcurrent} posisi bersamaan) → Wilson CI & p-value binomial cenderung terlalu optimis.`);
       }
     } else if (full.n > 1) {
       caveats.push('Wilson CI & p-value binomial mengasumsikan trade independen; trade yang beririsan waktu/market membuat interval lebih sempit dari kenyataan.');
