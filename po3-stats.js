@@ -26,6 +26,26 @@
     return Math.round(v * f) / f;
   }
 
+  // Round-trip spread per instrument. usd = price units, pct = % of entry price.
+  // Edit these to match the spread shown by your own broker.
+  const SPREADS = {
+    XAUUSD: { usd: 0.43 },   // OANDA standard account (spready.io, Dec 2026)
+    PAXGUSDT: { usd: 0.43 }, // ASSUMPTION: same as gold
+    SOLUSDT: { usd: 0.5 },   // FOREX.com Solana CFD page
+    BTCUSDT: { pct: 0.10 },  // ASSUMPTION, not a broker quote
+    ETHUSDT: { pct: 0.15 },  // ASSUMPTION, not a broker quote
+    XRPUSDT: { pct: 0.30 }   // ASSUMPTION, not a broker quote
+  };
+
+  // Spread cost of one trade expressed in R (spread / stop distance).
+  function spreadCostR(symbol, entry, sl, spreads = SPREADS) {
+    const s = spreads && spreads[symbol];
+    const risk = Math.abs(entry - sl);
+    if (!s || !Number.isFinite(risk) || risk <= 0) return 0;
+    const cost = Number.isFinite(s.usd) ? s.usd : entry * (s.pct || 0) / 100;
+    return cost / risk;
+  }
+
   function wilsonCi95(wins, n) {
     if (!n || n <= 0) return { low: 0, high: 0, margin: 0 };
     const z = 1.959963984540054;
@@ -134,7 +154,7 @@
     else if (trade.status === 2) rawR = p * rr1;
     else if (trade.status === 4) rawR = p * rr1;
     else if (trade.status === 3) rawR = p * rr1 + (1 - p) * rr2;
-    return rawR - feeR;
+    return rawR - feeR - (trade.costR || 0);
   }
 
   function computeTradeMetrics(closedTrades, partialPct = 50, feeR = 0) {
@@ -400,7 +420,7 @@
 
       const closed = res.poTrades
         .filter(t => t.status === 3 || t.status === 4 || t.status === -1 || t.status === 2)
-        .map(t => ({ ...t, symbol: ds.symbol, label: ds.label || ds.symbol }));
+        .map(t => ({ ...t, symbol: ds.symbol, label: ds.label || ds.symbol, costR: spreadCostR(ds.symbol, t.entry, t.sl, opts.spreads || SPREADS) }));
       const openRun = res.poTrades.filter(t => t.status === 0 || t.status === 1).length;
 
       allClosed.push(...closed);
@@ -440,6 +460,7 @@
       totalBars,
       testedCount,
       feeR,
+      avgSpreadR: allClosed.length ? round(allClosed.reduce((a, t) => a + t.costR, 0) / allClosed.length, 3) : 0,
       strictness: cfg.poSpotStrict,
       entryMode: cfg.poOrdEntryMode,
       trendFilter: cfg.poTrendFilter || 'Off',
@@ -512,6 +533,8 @@
   }
 
   return {
+    SPREADS,
+    spreadCostR,
     wilsonCi95,
     binomialUpperTailPValue,
     bonferroniP,
