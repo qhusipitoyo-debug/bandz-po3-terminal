@@ -85,6 +85,7 @@
           </select>
 
           <button class="btn-action" id="btnTogglePineDrawer">⚙️ Input Pine Lengkap</button>
+          <button class="btn-action" id="btnToggleCpDrawer" title="Kalibrasi parameter CyclePro AI v14.8">🧩 CyclePro Input</button>
           <button class="btn-action" id="btnForceRefresh">🔄 Refresh Data</button>
         </div>
       </div>
@@ -223,6 +224,83 @@
       </div>
     </div>
 
+    <!-- Collapsible CyclePro AI v14.8 Input Drawer -->
+    <div id="cpDrawer" class="pine-drawer" style="display:none;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
+        <b style="font:800 13px Manrope; color:var(--aqua);">🧩 Kalibrasi Parameter CyclePro AI v14.8 (Multi-Market Auto-Optimized + Winrate Validator)</b>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <label class="pine-toggle"><input type="checkbox" data-cpcfg="cpChartOverlay"> Tampilkan EMA 21/61/200 + sinyal di Chart</label>
+          <button class="btn-action" id="btnResetCp">↺ Reset Default CyclePro</button>
+        </div>
+      </div>
+
+      <div class="pine-grid" id="cpInputsGrid">
+        <label class="pine-field"><span>Profil Market</span>
+          <select data-cpcfg="cpProfile" class="ctrl-select">
+            <option value="Auto-Detect (Gold/Index/Crypto/Forex)">Auto-Detect</option>
+            <option value="Gold (XAU)">Gold (XAU)</option>
+            <option value="Index (US30/NAS/SPX)">Index</option>
+            <option value="Crypto (BTC/ETH)">Crypto</option>
+            <option value="Forex (EUR/GBP/JPY)">Forex</option>
+          </select>
+        </label>
+        <label class="pine-field"><span>Arah Sinyal &amp; Backtest</span>
+          <select data-cpcfg="cpTradeDirMode" class="ctrl-select">
+            <option value="Both (Buy & Sell)">Both (Buy &amp; Sell)</option>
+            <option value="Buy Only">Buy Only</option>
+            <option value="Sell Only">Sell Only</option>
+          </select>
+        </label>
+        <label class="pine-field"><span>Filter Tren HTF</span>
+          <select data-cpcfg="cpHtfFilterMode" class="ctrl-select">
+            <option value="Auto (&lt; 4H pakai Tren 4H)">Auto (&lt; 4H pakai 4H)</option>
+            <option value="Selalu Aktif (HTF)">Selalu Aktif (HTF)</option>
+            <option value="Off">Off</option>
+          </select>
+        </label>
+        <label class="pine-field"><span>EMA Fast</span><input type="number" min="5" max="100" step="1" data-cpcfg="cpEmaFastLen" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>EMA Mid</span><input type="number" min="10" max="200" step="1" data-cpcfg="cpEmaSlowLen" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>EMA Macro</span><input type="number" min="50" max="400" step="1" data-cpcfg="cpEmaMacroLen" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>DSS Period</span><input type="number" min="3" max="50" step="1" data-cpcfg="cpDssPeriod" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>DSS Smoothing</span><input type="number" min="2" max="30" step="1" data-cpcfg="cpDssSmooth" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>DSS Oversold Zone</span><input type="number" min="15" max="45" step="1" data-cpcfg="cpDssOsLevel" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>DSS Overbought Zone</span><input type="number" min="55" max="85" step="1" data-cpcfg="cpDssObLevel" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>DCH Peak Days</span><input type="number" min="3" max="60" step="1" data-cpcfg="cpDchTargetDays" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>DCL Cycle Days</span><input type="number" min="10" max="120" step="1" data-cpcfg="cpDclTargetDays" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>WCL Cycle Days</span><input type="number" min="30" max="365" step="1" data-cpcfg="cpWclTargetDays" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>Swing Length SMC</span><input type="number" min="2" max="20" step="1" data-cpcfg="cpSwingLen" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>Memori Sinyal (Bar)</span><input type="number" min="1" max="20" step="1" data-cpcfg="cpSignalMemoryBars" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>Minimal Skor Setup (%)</span><input type="number" min="40" max="90" step="1" data-cpcfg="cpMinSetupScore" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>Max Jarak Entry EMA21 (ATR)</span><input type="number" min="0.5" max="4" step="0.1" data-cpcfg="cpMaxDistEmaAtr" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>ATR Length</span><input type="number" min="5" max="40" step="1" data-cpcfg="cpAtrLen" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>Mode Uji Exit</span>
+          <select data-cpcfg="cpBtExitMode" class="ctrl-select">
+            <option value="Auto by Market Profile">Auto by Market Profile</option>
+            <option value="RR 1:1.25 (Forex/Scalp)">RR 1:1.25 (Forex/Scalp)</option>
+            <option value="RR 1:1.5 (Balanced)">RR 1:1.5 (Balanced)</option>
+            <option value="RR 1:2 (Trend/Crypto)">RR 1:2 (Trend/Crypto)</option>
+            <option value="Partial TP1 (BE) + TP2">Partial TP1 (BE) + TP2</option>
+            <option value="TP1 (1:1 RR)">TP1 (1:1 RR)</option>
+          </select>
+        </label>
+        <label class="pine-field"><span>Biaya Spread/Fee (R)</span><input type="number" min="0" max="0.5" step="0.01" data-cpcfg="cpBtCostR" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>Risiko per Trade (%)</span><input type="number" min="0.1" max="10" step="0.1" data-cpcfg="cpRiskPerTradePct" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>Minimal Sampel Valid</span><input type="number" min="10" max="200" step="1" data-cpcfg="cpMinBtSample" class="ctrl-input mono"></label>
+        <label class="pine-field"><span>Jeda Antar Trade (Bar)</span><input type="number" min="0" max="20" step="1" data-cpcfg="cpCooldownBars" class="ctrl-input mono"></label>
+      </div>
+
+      <div style="display:flex; flex-wrap:wrap; gap:10px 18px; margin-top:12px;">
+        <label class="pine-toggle"><input type="checkbox" data-cpcfg="cpUseAdxFilter"> Filter Anti-Sideways (ADX)</label>
+        <label class="pine-toggle"><input type="checkbox" data-cpcfg="cpUseDailyCycle"> Kunci Cycle Tracker ke Daily</label>
+        <label class="pine-toggle"><input type="checkbox" data-cpcfg="cpUseSmc"> Filter Order Block &amp; FVG</label>
+        <label class="pine-toggle"><input type="checkbox" data-cpcfg="cpUseFlipExit"> Auto-Close saat EMA 21/61 berbalik</label>
+        <label class="pine-toggle"><input type="checkbox" data-cpcfg="cpShowOrderLabels"> Label Entry BUY/SELL di Chart</label>
+        <label class="pine-toggle"><input type="checkbox" data-cpcfg="cpShowBullishPatterns"> Pola Bullish</label>
+        <label class="pine-toggle"><input type="checkbox" data-cpcfg="cpShowBearishPatterns"> Pola Bearish</label>
+        <label class="pine-toggle"><input type="checkbox" data-cpcfg="cpShowNeutralPatterns"> Pola Netral</label>
+      </div>
+    </div>
+
     <!-- Main Interactive Workspace: Chart (Left) + Signal Panel & Order Execution (Right) -->
     <div class="workspace-grid">
 
@@ -301,6 +379,30 @@
 
           <table class="sig-panel-table">
             <tbody id="sigPanelBody"></tbody>
+          </table>
+        </div>
+
+        <!-- CyclePro AI v14.8 Signal Panel -->
+        <div class="panel-box" style="padding:15px 16px;" id="cpSignalPanel">
+          <div class="panel-header" style="margin-bottom:10px; padding-bottom:8px;">
+            <div>
+              <div class="eyebrow">CyclePro AI v14.8 · Auto-Optimized Engine</div>
+              <h3 id="cpPanelTitle">CyclePro · <span id="cpPanelProfile">AUTO</span></h3>
+            </div>
+            <div style="display:flex; gap:6px;">
+              <label class="pine-toggle" title="Overlay EMA 21/61/200 dan marker sinyal pada chart"><input type="checkbox" data-cpcfg="cpChartOverlay"> Chart Overlay</label>
+              <button class="btn-action" id="btnLoadCpToTicket" title="Isi Entry, SL, TP1, TP2 dari sinyal CyclePro ke form eksekusi">⚡ Isi ke Ticket</button>
+              <button class="btn-action" id="btnCopyCpSignal">📋 Salin</button>
+            </div>
+          </div>
+
+          <div class="sig-action-row" id="cpActionBanner" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span id="cpActionText">Memuat sinyal CyclePro...</span>
+            <span class="badge-pill wait" id="cpQualityBadge">⏳ Checking...</span>
+          </div>
+
+          <table class="sig-panel-table">
+            <tbody id="cpPanelBody"></tbody>
           </table>
         </div>
 
@@ -502,8 +604,61 @@
       <div id="auditCalibCompareWrap" style="margin-top:16px; display:none; overflow-x:auto;"></div>
     </div>
 
+    <!-- CyclePro AI Winrate Validator & Real-Trading Readiness -->
+    <div class="panel-box" style="margin-top:18px;" id="cpStatsPanel">
+      <div class="panel-header">
+        <div>
+          <div class="eyebrow">CyclePro AI v14.8 · Non-Repainting Backtest Engine</div>
+          <h3>📊 CyclePro Winrate Validator &amp; Kelayakan Real Trading</h3>
+          <p>Menguji entry BUY/SELL + SL/TP dengan logika non-repainting (entry bar berikutnya), mode exit sesuai profil market, serta gate PF / Expectancy / Winrate / Drawdown sesuai input Pine.</p>
+          <p style="margin-top:6px; font-size:11px; color:var(--amber); line-height:1.5;">
+            ⚠️ <b>Catatan metode:</b> (1) Statistik dihitung dari bar historis yang sama dengan chart (forming bar terakhir dibuang). (2) Mode auto exit mengikuti profil aset: Crypto 1:2, Gold/Index 1:1.5, Forex 1:1.25. (3) Biaya spread/fee dikurangi per trade sesuai input <code>cpBtCostR</code>. (4) Hasil uji bukan jaminan performa masa depan dan bukan saran finansial.
+          </p>
+        </div>
+        <div class="control-group">
+          <select id="cpAuditScope" class="ctrl-select">
+            <option value="all">Semua 6 Market</option>
+            <option value="active">Market Chart Aktif Saja</option>
+          </select>
+          <select id="cpAuditTf" class="ctrl-select">
+            <option value="5m">TF 5m (~6.000 bar)</option>
+            <option value="15m" selected>TF 15m (~6.000 bar)</option>
+            <option value="1h">TF 1H (~3.000 bar)</option>
+          </select>
+          <button class="btn-action" id="btnRunCpAudit">🧪 Jalankan Uji CyclePro</button>
+        </div>
+      </div>
+
+      <div id="cpVerdictBox" class="audit-verdict">
+        <div>
+          <span class="badge-pill wait" id="cpVerdictBadge">MEMUAT AUDIT...</span>
+          <p id="cpVerdictSummary" style="margin:6px 0 0; font-size:12.5px; color:#dff5fb;">Menyiapkan simulasi CyclePro AI...</p>
+        </div>
+        <div class="mono" style="text-align:right; font-size:11.5px; color:var(--muted);" id="cpAuditMetaInfo">–</div>
+      </div>
+
+      <div class="audit-kpi-grid" id="cpKpiGrid"></div>
+
+      <div class="audit-split-grid">
+        <div>
+          <h4 style="font:800 13.5px Manrope; color:var(--aqua); margin:0 0 8px;">✅ Gate Kelayakan (PF · Exp · WR · Drawdown · Sampel)</h4>
+          <div id="cpGatesList" class="audit-gates-list"></div>
+          <div id="cpAuditCaveats" style="margin-top:10px; font-size:11px; color:var(--muted); line-height:1.55;"></div>
+        </div>
+        <div>
+          <h4 style="font:800 13.5px Manrope; color:var(--aqua); margin:0 0 8px;">📈 Kurva Ekuitas Kumulatif (R-Multiple)</h4>
+          <div id="cpEquityWrap" class="audit-eq-box"></div>
+        </div>
+      </div>
+
+      <div style="margin-top:16px; overflow-x:auto;">
+        <h4 style="font:800 13.5px Manrope; color:#fff; margin:0 0 8px;">Rincian Statistik CyclePro per Instrumen</h4>
+        <div id="cpBySymbolWrap"></div>
+      </div>
+    </div>
+
     <div class="footer">
-      Bandz Po3 Profiler Web Trading Terminal — Faithful port of <code>Bandz_Po3_Profiler_Calibrated.pine</code> (v6.0) dengan tampilan MacroIntel Glassmorphism. Live feed dari Binance Vision &amp; Gold Spot/COMEX / Deriv WS. Bukan saran finansial.
+      Bandz Po3 Profiler Web Trading Terminal — Faithful port of <code>Bandz_Po3_Profiler_Calibrated.pine</code> (v6.0) + <code>CyclePro AI v14.8</code> (Multi-Market Auto-Optimized &amp; Winrate Validator) dengan tampilan MacroIntel Glassmorphism. Live feed dari Binance Vision &amp; Gold Spot/COMEX / Deriv WS. Bukan saran finansial.
     </div>
 
   </div>
@@ -512,6 +667,7 @@
   <div class="toast-container" id="toastContainer"></div>
 
   <script src="po3-engine.js"></script>
+  <script src="cyclepro-engine.js"></script>
   <script src="po3-stats.js"></script>
   <script src="po3-macro.js"></script>
   <script src="feed-manager.js"></script>

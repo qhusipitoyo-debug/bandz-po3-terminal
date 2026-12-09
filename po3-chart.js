@@ -66,11 +66,13 @@
       this.render();
     }
 
-    setData({ analysis, manualOrders, quote, digits }) {
+    setData({ analysis, manualOrders, quote, digits, cpAnalysis, cpOverlay }) {
       this.analysis = analysis;
       this.manualOrders = Array.isArray(manualOrders) ? manualOrders : [];
       this.quote = quote || null;
       if (Number.isFinite(digits)) this.digits = digits;
+      this.cpAnalysis = cpAnalysis || null;
+      this.cpOverlay = Boolean(cpOverlay);
       this.render();
     }
 
@@ -707,6 +709,52 @@
 
         ctx.fillStyle = col;
         ctx.fillRect(x - cBodyW / 2, top, cBodyW, bodyH);
+      }
+
+      // ── 5B) CyclePro AI v14.8 EMA overlay + fresh-entry markers ────────────
+      if (this.cpOverlay && this.cpAnalysis) {
+        const cp = this.cpAnalysis;
+        const emaLines = [
+          { arr: cp.ema21, color: 'rgba(242, 184, 75, 0.85)', width: 1.5 },
+          { arr: cp.ema61, color: 'rgba(93, 183, 232, 0.85)', width: 1.5 },
+          { arr: cp.ema200, color: 'rgba(180, 190, 205, 0.65)', width: 1.3 }
+        ];
+        for (const line of emaLines) {
+          if (!Array.isArray(line.arr) || line.arr.length !== N) continue;
+          ctx.save();
+          ctx.strokeStyle = line.color;
+          ctx.lineWidth = line.width;
+          ctx.beginPath();
+          let started = false;
+          for (let i = visStartIdx; i <= visEndIdx; i++) {
+            const ev = line.arr[i];
+            if (!Number.isFinite(ev)) continue;
+            const ex = barToX(i), ey = priceToY(ev);
+            if (!started) { ctx.moveTo(ex, ey); started = true; }
+            else ctx.lineTo(ex, ey);
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+        if (Array.isArray(cp.signalMarkers)) {
+          for (const mk of cp.signalMarkers) {
+            if (mk.bar < visStartIdx || mk.bar > visEndIdx) continue;
+            const mx = barToX(mk.bar);
+            const my = priceToY(mk.price);
+            const up = mk.side === 1;
+            ctx.save();
+            ctx.fillStyle = up ? '#18d19a' : '#ff647d';
+            ctx.beginPath();
+            if (up) {
+              ctx.moveTo(mx, my + 16); ctx.lineTo(mx - 6, my + 26); ctx.lineTo(mx + 6, my + 26);
+            } else {
+              ctx.moveTo(mx, my - 16); ctx.lineTo(mx - 6, my - 26); ctx.lineTo(mx + 6, my - 26);
+            }
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+          }
+        }
       }
 
       // ── 6) SMT / SSMT Diagonal Chart Lines ─────────────────────────────────

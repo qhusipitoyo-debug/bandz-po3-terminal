@@ -5,6 +5,7 @@
   'use strict';
 
   const Engine = window.BandzPo3Engine;
+  const CyclePro = window.CycleProEngine;
   const Stats = window.BandzPo3Stats;
   const Macro = window.BandzPo3Macro;
   const { MARKETS, LiveFeedManager } = window.BandzFeedManager;
@@ -12,6 +13,7 @@
   const ChartClass = window.BandzPo3Chart;
 
   const SETTINGS_KEY = 'bandz_po3_settings_v3';
+  const CP_SETTINGS_KEY = 'bandz_cyclepro_settings_v1';
   const $ = sel => document.querySelector(sel);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -34,6 +36,8 @@
     macroReport: null,
     macroTimer: null,
     settings: loadSettings(),
+    cpSettings: CyclePro ? loadCpSettings() : {},
+    cpAnalysis: null,
     analysis: null
   };
 
@@ -49,6 +53,21 @@
   function saveSettings() {
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(APP.settings));
+    } catch (_) {}
+  }
+
+  function loadCpSettings() {
+    const base = { ...(CyclePro ? CyclePro.DEFAULT_SETTINGS : {}), cpChartOverlay: false };
+    try {
+      const raw = localStorage.getItem(CP_SETTINGS_KEY);
+      if (raw) Object.assign(base, JSON.parse(raw));
+    } catch (_) {}
+    return base;
+  }
+
+  function saveCpSettings() {
+    try {
+      localStorage.setItem(CP_SETTINGS_KEY, JSON.stringify(APP.cpSettings));
     } catch (_) {}
   }
 
@@ -284,6 +303,7 @@
 
     APP.analysis = result;
     APP.scannerResults[APP.symbol] = result;
+    runCycleProAnalysis(bundle);
 
     // Emit live notifications only for events occurring AFTER page boot
     if (!isFreshLoad && result.alertLog.length > 0) {
@@ -303,6 +323,7 @@
 
     renderPo3Header();
     renderSignalPanel();
+    renderCycleProPanel();
     renderPeersAndChecklist();
     renderSingleScannerCard(APP.symbol, result);
     if (APP.macroReport) {
@@ -313,6 +334,97 @@
     if (APP.deskTab === 'po3stats' || APP.deskTab === 'alerts') renderDeskTable();
   }
 
+  // ── CyclePro AI v14.8 Engine Execution ────────────────────────────────────
+  function runCycleProAnalysis(bundle) {
+    if (!CyclePro || !bundle || !Array.isArray(bundle.bars) || bundle.bars.length === 0) return;
+    const sp = marketSpec(APP.symbol);
+    APP.cpAnalysis = CyclePro.analyze({
+      bars: bundle.bars,
+      symbol: APP.symbol,
+      assetClass: sp.assetClass,
+      chartTf: APP.tf,
+      settings: { ...APP.cpSettings, mintick: sp.mintick, digits: sp.digits },
+      nowMs: Date.now()
+    });
+  }
+
+  function renderCycleProPanel() {
+    const an = APP.cpAnalysis;
+    if (!an || !$('#cpPanelBody')) return;
+    const sp = an.signalPanel || {};
+    const cell = v => v && v.text !== undefined ? v : { text: '–', tone: 'muted' };
+    const q = an.setupQuality || {};
+    const tone = q.tone || 'muted';
+
+    $('#cpPanelProfile').textContent = an.profile || 'AUTO';
+    const banner = $('#cpActionBanner');
+    banner.className = `sig-action-row ${tone === 'bull' ? 'bull' : tone === 'bear' ? 'bear' : tone === 'accent' ? 'accent' : ''}`;
+    $('#cpActionText').textContent = `ACTION: ${q.badge || 'NO TRADE'}`;
+    const badge = $('#cpQualityBadge');
+    badge.className = `badge-pill ${tone === 'bull' ? 'buy' : tone === 'bear' ? 'sell' : tone === 'accent' ? 'accent' : 'wait'}`;
+    badge.textContent = `${an.profile || 'AUTO'} · ${q.score != null ? q.score : 0}/100`;
+
+    const rows = [
+      ['Engine / Market Phase', cell(sp.phase)],
+      ['Status Puncak (DCH)', cell(sp.dch)],
+      ['SMC Zone (OB/FVG)', cell(sp.smc)],
+      ['Pattern Status', cell(sp.pattern)],
+      ['DCL Age (Hari)', cell(sp.dclAge)],
+      ['Est. Next DCL', cell(sp.estDcl)],
+      ['WCL Age (Hari)', cell(sp.wclAge)],
+      ['Est. Next WCL', cell(sp.estWcl)],
+      ['DSS Bressert', cell(sp.dss)],
+      ['AI Score (Buy / Sell)', cell(sp.scores)],
+      ['Order Signal', cell(sp.action)],
+      ['--- ORDER LEVELS ---', cell(sp.levels)],
+      [an.totals && an.totals.inDchWindow ? 'Target DCH (Puncak)' : 'Target DCL (Bottom)', cell(sp.target)],
+      ['Entry Order', cell(sp.entry)],
+      ['Stop Loss (SL)', cell(sp.sl)],
+      ['Take Profit (TP1/TP2)', cell(sp.tp)]
+    ];
+    $('#cpPanelBody').innerHTML = rows.map(([k, v]) => `
+      <tr>
+        <td>${esc(k)}</td>
+        <td class="tone-${esc(v.tone)}">${esc(v.text)}</td>
+      </tr>
+    `).join('');
+  }
+
+  function loadCycleProIntoTicket() {
+    const od = APP.cpAnalysis && APP.cpAnalysis.displayOrder;
+    if (!od || !od.valid) {
+      showToast('CyclePro AI', 'Belum ada order CyclePro yang valid untuk dimuat.', 'accent');
+      return;
+    }
+    $('#inEntry').value = od.entry;
+    $('#inSl').value = od.sl;
+    $('#inTp1').value = od.tp1;
+    $('#inTp2').value = od.tp2;
+    updateRrrPreview();
+    showToast('CyclePro AI', `Order ${od.side === 1 ? 'BUY' : 'SELL'} dimuat ke ticket.`, od.side === 1 ? 'bull' : 'bear');
+  }
+
+  function copyCycleProSignal() {
+    const an = APP.cpAnalysis;
+    if (!an) return;
+    const od = an.displayOrder || {};
+    const f = an.helpers && an.helpers.fmtPrice ? an.helpers.fmtPrice : v => Number.isFinite(v) ? String(v) : '–';
+    const txt = od && od.valid
+      ? `[CyclePro AI v14.8 - ${APP.symbol} ${APP.tf}]\nProfile: ${an.profile}\nAction: ${(an.setupQuality || {}).badge || 'NO TRADE'}\nOrder: ${od.side === 1 ? 'BUY' : 'SELL'} RR 1:${od.rr}\nEntry: ${f(od.entry)}\nSL: ${f(od.sl)}\nTP1: ${f(od.tp1)}\nTP2: ${f(od.tp2)}\nWinrate: ${(an.stats || {}).winRate}% · PF ${(an.stats || {}).profitFactor} · Exp ${(an.stats || {}).expectancyR}R`
+      : `[CyclePro AI v14.8 - ${APP.symbol} ${APP.tf}]\nProfile: ${an.profile}\nAction: ${(an.setupQuality || {}).badge || 'NO TRADE'}\nBelum ada order valid.`;
+    const fallback = () => {
+      const ta = document.createElement('textarea');
+      ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); } catch (_) {}
+      ta.remove();
+      showToast('Disalin ke Clipboard', txt, 'accent');
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(() => showToast('Disalin ke Clipboard', txt, 'accent')).catch(fallback);
+    } else fallback();
+  }
+
   function updateChartOnly() {
     if (!chart || !APP.analysis) return;
     const sp = marketSpec(APP.symbol);
@@ -320,7 +432,9 @@
       analysis: APP.analysis,
       manualOrders: desk.getActiveForSymbol(APP.symbol),
       quote: feed.quotes[APP.symbol],
-      digits: sp.digits
+      digits: sp.digits,
+      cpAnalysis: APP.cpAnalysis,
+      cpOverlay: Boolean(APP.cpSettings.cpChartOverlay)
     });
   }
 
@@ -1269,6 +1383,168 @@
     renderStatsAudit(audit);
   }
 
+  // ── CyclePro AI Winrate Validator ──────────────────────────────────────────
+  function cpAggregateStats(rows, minSample, reqWR) {
+    const sum = k => rows.reduce((a, r) => a + (Number(r[k]) || 0), 0);
+    const totalTrades = sum('totalTrades');
+    const winTrades = sum('winTrades');
+    const lossTrades = sum('lossTrades');
+    const beTrades = sum('beTrades');
+    const grossProfitR = sum('grossProfitR');
+    const grossLossR = sum('grossLossR');
+    const netProfitR = sum('netProfitR');
+    const maxDrawdownR = rows.reduce((a, r) => Math.max(a, Number(r.maxDrawdownR) || 0), 0);
+    const maxLossStreak = rows.reduce((a, r) => Math.max(a, Number(r.maxLossStreak) || 0), 0);
+    const winRate = totalTrades > 0 ? winTrades * 100 / totalTrades : 0;
+    const profitFactor = grossLossR > 0 ? grossProfitR / grossLossR : (grossProfitR > 0 ? 99.9 : 0);
+    const expectancyR = totalTrades > 0 ? netProfitR / totalTrades : 0;
+    const pfTxt = totalTrades === 0 ? '-' : grossLossR === 0 ? (grossProfitR > 0 ? 'INF' : '0.00') : profitFactor.toFixed(2);
+    const hasEnoughSample = totalTrades >= minSample;
+    const passPF = grossLossR === 0 ? grossProfitR > 0 : profitFactor >= 1.30;
+    const passExp = expectancyR >= 0.15;
+    const passWR = winRate >= reqWR;
+    const passDD = maxDrawdownR <= 12.0;
+    let verdict = { text: 'SAMPEL KURANG', tone: 'muted', reason: `Baru ${totalTrades} trade (min ${minSample})` };
+    if (hasEnoughSample && passPF && passExp && passWR && passDD) {
+      verdict = { text: 'SIAP REAL TRADING', tone: 'bull', reason: 'Lolos PF>=1.3 | Exp>=0.15R | DD<=12R | WR>=target' };
+    } else if (hasEnoughSample && (grossLossR === 0 ? grossProfitR > 0 : profitFactor >= 1.05) && expectancyR > 0 && maxDrawdownR <= 15.0) {
+      const fails = [];
+      if (!passPF) fails.push('PF<1.3');
+      if (!passWR) fails.push(`WR<${reqWR}%`);
+      if (!passExp) fails.push('Exp<0.15R');
+      if (!passDD) fails.push('DD>12R');
+      verdict = { text: 'PERLU OPTIMASI / DEMO', tone: 'accent', reason: fails.join(' | ') };
+    } else if (hasEnoughSample) {
+      verdict = { text: 'TIDAK LAYAK REAL', tone: 'bear', reason: expectancyR <= 0 ? 'Expectancy negatif/0 (Rugi)' : 'PF rendah atau DD terlalu besar' };
+    }
+    return {
+      totalTrades, winTrades, lossTrades, beTrades, grossProfitR, grossLossR, netProfitR,
+      maxDrawdownR, maxLossStreak, winRate, profitFactor, expectancyR, pfTxt,
+      reqWR, hasEnoughSample, passPF, passExp, passWR, passDD, verdict
+    };
+  }
+
+  function renderCpAudit(audit) {
+    if (!audit) return;
+    const { rows, agg, scope, tf, totalBars } = audit;
+    const vBox = $('#cpVerdictBox');
+    vBox.className = `audit-verdict ${agg.verdict.tone === 'bull' ? 'ready' : agg.verdict.tone === 'bear' ? 'not-ready' : ''}`;
+    const vBadge = $('#cpVerdictBadge');
+    vBadge.textContent = agg.verdict.text;
+    vBadge.className = `badge-pill ${agg.verdict.tone === 'bull' ? 'buy' : agg.verdict.tone === 'bear' ? 'sell' : agg.verdict.tone === 'accent' ? 'accent' : 'wait'}`;
+    $('#cpVerdictSummary').textContent = `${agg.verdict.reason} · ${agg.totalTrades} trade · Winrate ${agg.winRate.toFixed(1)}% · PF ${agg.pfTxt} · Expectancy ${agg.expectancyR >= 0 ? '+' : ''}${agg.expectancyR.toFixed(2)}R`;
+    $('#cpAuditMetaInfo').innerHTML = `TF: <b>${esc(tf.toUpperCase())}</b> · <b>${totalBars.toLocaleString('en-US')}</b> Bars · <b>${rows.length}</b> Instrumen (${scope === 'all' ? 'semua market' : 'chart aktif'})<br>Exit: <b>${esc(rows[0] ? rows[0].effExitMode : 'Auto')}</b> · Fee: <b>-${(APP.cpSettings.cpBtCostR || 0).toFixed(2)}R</b> · Sampel min: <b>${APP.cpSettings.cpMinBtSample || 30}</b>`;
+
+    const kpis = [
+      {
+        label: 'Win Rate Total', val: `${agg.winRate.toFixed(1)}%`,
+        sub: `${agg.winTrades}W / ${agg.lossTrades}L / ${agg.beTrades}BE · target ${agg.reqWR}%`,
+        col: agg.passWR ? 'var(--green)' : 'var(--amber)'
+      },
+      {
+        label: 'Profit Factor', val: agg.pfTxt,
+        sub: `Gross +${agg.grossProfitR.toFixed(2)}R / -${agg.grossLossR.toFixed(2)}R`,
+        col: agg.passPF ? 'var(--green)' : 'var(--red)'
+      },
+      {
+        label: 'Expectancy / Trade', val: `${agg.expectancyR >= 0 ? '+' : ''}${agg.expectancyR.toFixed(2)} R`,
+        sub: `Net ${agg.netProfitR >= 0 ? '+' : ''}${agg.netProfitR.toFixed(2)}R · ${(agg.netProfitR * (APP.cpSettings.cpRiskPerTradePct || 1)).toFixed(1)}% modal`,
+        col: agg.passExp ? 'var(--green)' : 'var(--red)'
+      },
+      {
+        label: 'Max Drawdown & Streak', val: `-${agg.maxDrawdownR.toFixed(2)}R (${agg.maxLossStreak}x SL)`,
+        sub: `Gate DD: <=12R · Risiko ${(APP.cpSettings.cpRiskPerTradePct || 1).toFixed(1)}%/R`,
+        col: agg.passDD ? 'var(--aqua)' : 'var(--red)'
+      }
+    ];
+    $('#cpKpiGrid').innerHTML = kpis.map(k => `
+      <div class="audit-kpi" style="border-left-color:${k.col};">
+        <small>${esc(k.label)}</small>
+        <b style="color:${k.col};">${esc(k.val)}</b>
+        <span>${esc(k.sub)}</span>
+      </div>
+    `).join('');
+
+    const gates = [
+      { name: 'Sampel Valid', target: `>= ${APP.cpSettings.cpMinBtSample || 30} trade`, actual: `${agg.totalTrades} trade`, passed: agg.hasEnoughSample },
+      { name: 'Profit Factor', target: '>= 1.30', actual: agg.pfTxt, passed: agg.passPF },
+      { name: 'Expectancy', target: '>= 0.15 R / trade', actual: `${agg.expectancyR.toFixed(2)} R`, passed: agg.passExp },
+      { name: 'Win Rate', target: `>= ${agg.reqWR}%`, actual: `${agg.winRate.toFixed(1)}%`, passed: agg.passWR },
+      { name: 'Max Drawdown', target: '<= 12 R', actual: `${agg.maxDrawdownR.toFixed(2)} R`, passed: agg.passDD }
+    ];
+    $('#cpGatesList').innerHTML = gates.map(g => `
+      <div class="audit-gate-item ${g.passed ? 'pass' : 'fail'}">
+        <div>
+          <b style="color:#fff;">${g.passed ? '✓' : '✗'} ${esc(g.name)}</b>
+          <div style="font-size:10.5px; color:var(--muted);">Syarat: ${esc(g.target)}</div>
+        </div>
+        <div class="mono" style="text-align:right; color:${g.passed ? 'var(--green)' : 'var(--red)'}; font-weight:700;">${esc(g.actual)}</div>
+      </div>
+    `).join('');
+
+    $('#cpAuditCaveats').innerHTML = rows.length
+      ? `<b>⚠️ Batasan metode:</b><ul style="margin:4px 0 0 18px; padding:0;"><li>Forming bar terakhir dibuang — hasil hanya dari candle yang sudah ditutup.</li><li>Entry dieksekusi di open bar setelah sinyal (non-repainting), bukan di close sinyal.</li><li>Trade antar aset dapat beririsan; Winrate & PF tidak memperhitungkan korelasi portofolio.</li><li>Mode exit otomatis mengikuti profil market (Crypto 1:2 / Gold-Index 1:1.5 / Forex 1:1.25).</li></ul>`
+      : 'Belum ada dataset yang memenuhi minimal bar.';
+
+    const maxLen = rows.reduce((m, r) => Math.max(m, Array.isArray(r.equityCurve) ? r.equityCurve.length : 1), 1);
+    const curve = Array.from({ length: maxLen }, (_, i) => rows.reduce((s, r) => {
+      const ec = Array.isArray(r.equityCurve) && r.equityCurve.length ? r.equityCurve : [0];
+      return s + (Number(ec[Math.min(i, ec.length - 1)]) || 0);
+    }, 0));
+    $('#cpEquityWrap').innerHTML = renderEquitySvg(curve, curve.length - 1);
+
+    $('#cpBySymbolWrap').innerHTML = rows.length ? `
+      <table class="data-table mono">
+        <thead><tr><th>Instrumen</th><th>Profil</th><th>Mode Exit</th><th>Trade</th><th>Win Rate</th><th>PF</th><th>Expectancy</th><th>Net R</th><th>Max DD</th><th>Verdict</th></tr></thead>
+        <tbody>${rows.map(r => `
+          <tr>
+            <td>${esc(r.label)}</td>
+            <td>${esc(r.profile)}</td>
+            <td>${esc(r.effExitMode)} (1:${r.effRR})</td>
+            <td>${r.totalTrades} (${r.winTrades}W/${r.lossTrades}L)</td>
+            <td style="color:${r.passWR ? 'var(--green)' : 'var(--amber)'};">${r.winRate.toFixed(1)}%</td>
+            <td style="color:${r.passPF ? 'var(--green)' : 'var(--red)'};">${esc(r.pfTxt)}</td>
+            <td style="color:${r.expectancyR > 0 ? 'var(--green)' : 'var(--red)'};">${r.expectancyR >= 0 ? '+' : ''}${r.expectancyR.toFixed(2)}R</td>
+            <td style="color:${r.netProfitR > 0 ? 'var(--green)' : 'var(--red)'};">${r.netProfitR >= 0 ? '+' : ''}${r.netProfitR.toFixed(2)}R</td>
+            <td>${r.maxDrawdownR.toFixed(2)}R</td>
+            <td><span class="badge-pill ${r.verdict.tone === 'bull' ? 'buy' : r.verdict.tone === 'bear' ? 'sell' : 'wait'}">${esc(r.verdict.text)}</span></td>
+          </tr>
+        `).join('')}</tbody>
+      </table>` : '<p style="font-size:12px; color:var(--muted);">Tidak ada data untuk ditampilkan.</p>';
+  }
+
+  async function runCpAudit() {
+    if (!CyclePro || !$('#cpVerdictBadge')) return;
+    const scope = $('#cpAuditScope') ? $('#cpAuditScope').value : 'all';
+    const tf = $('#cpAuditTf') ? $('#cpAuditTf').value : '15m';
+    const badge = $('#cpVerdictBadge');
+    badge.textContent = 'MENGHITUNG...';
+    badge.className = 'badge-pill accent';
+    $('#cpVerdictSummary').textContent = `Menjalankan simulasi CyclePro AI v14.8 pada hingga ${tf === '1h' ? '3.000' : '6.000'} bar per aset...`;
+
+    const datasets = await fetchAuditDatasets(scope, tf);
+    const rows = [];
+    let totalBars = 0;
+    for (const ds of datasets) {
+      const bars = Array.isArray(ds.bars) ? ds.bars.slice(0, -1) : [];
+      if (bars.length < 30) continue;
+      totalBars += bars.length;
+      const r = CyclePro.analyze({
+        bars, symbol: ds.symbol, assetClass: ds.assetClass, chartTf: ds.tf,
+        settings: { ...APP.cpSettings, mintick: ds.mintick, digits: ds.digits },
+        nowMs: bars[bars.length - 1].t
+      });
+      rows.push({
+        symbol: ds.symbol, label: ds.label || ds.symbol, profile: r.profile,
+        equityCurve: r.equityCurve,
+        ...r.stats
+      });
+    }
+    const reqWR = rows.length ? rows[0].reqWR : 50;
+    const agg = cpAggregateStats(rows, APP.cpSettings.cpMinBtSample || 30, reqWR);
+    renderCpAudit({ rows, agg, scope, tf, totalBars });
+  }
+
   async function runCalibrationComparison() {
     if (!Stats) return;
     const scope = $('#auditScope') ? $('#auditScope').value : 'all';
@@ -1331,6 +1607,11 @@
       if (el.type === 'checkbox') el.checked = Boolean(APP.settings[k]);
       else el.value = APP.settings[k];
     });
+    document.querySelectorAll('[data-cpcfg]').forEach(el => {
+      const k = el.getAttribute('data-cpcfg');
+      if (el.type === 'checkbox') el.checked = Boolean(APP.cpSettings[k]);
+      else el.value = APP.cpSettings[k];
+    });
     $('#selectStrict').value = APP.settings.poSpotStrict;
     $('#selectPreset').value = APP.settings.poPreset;
     document.querySelectorAll('#layerQuickToggles .chip').forEach(btn => {
@@ -1382,6 +1663,34 @@
       syncPineInputsFromState();
       runPo3Analysis(true);
     });
+
+    if ($('#btnToggleCpDrawer')) $('#btnToggleCpDrawer').addEventListener('click', () => {
+      const d = $('#cpDrawer');
+      d.style.display = d.style.display === 'none' ? 'block' : 'none';
+    });
+
+    if ($('#btnResetCp')) $('#btnResetCp').addEventListener('click', () => {
+      APP.cpSettings = { ...CyclePro.DEFAULT_SETTINGS, cpChartOverlay: false };
+      saveCpSettings();
+      syncPineInputsFromState();
+      runPo3Analysis(true);
+      runCpAudit();
+    });
+
+    document.querySelectorAll('[data-cpcfg]').forEach(el => {
+      el.addEventListener('change', () => {
+        const k = el.getAttribute('data-cpcfg');
+        if (el.type === 'checkbox') APP.cpSettings[k] = el.checked;
+        else if (el.type === 'number') APP.cpSettings[k] = parseFloat(el.value);
+        else APP.cpSettings[k] = el.value;
+        saveCpSettings();
+        syncPineInputsFromState();
+        runPo3Analysis(true);
+      });
+    });
+
+    if ($('#btnLoadCpToTicket')) $('#btnLoadCpToTicket').addEventListener('click', loadCycleProIntoTicket);
+    if ($('#btnCopyCpSignal')) $('#btnCopyCpSignal').addEventListener('click', copyCycleProSignal);
 
     $('#btnForceRefresh').addEventListener('click', () => {
       feed.loadBundle(APP.symbol, APP.tf, false);
@@ -1545,6 +1854,9 @@
     if ($('#auditStressFee')) $('#auditStressFee').addEventListener('change', runStatsAudit);
     if ($('#auditTf')) $('#auditTf').addEventListener('change', runStatsAudit);
     if ($('#auditScope')) $('#auditScope').addEventListener('change', runStatsAudit);
+    if ($('#btnRunCpAudit')) $('#btnRunCpAudit').addEventListener('click', runCpAudit);
+    if ($('#cpAuditTf')) $('#cpAuditTf').addEventListener('change', runCpAudit);
+    if ($('#cpAuditScope')) $('#cpAuditScope').addEventListener('change', runCpAudit);
   }
 
   // ── Boot ──────────────────────────────────────────────────────────────────
@@ -1573,6 +1885,7 @@
     if (!APP.macroTimer) {
       APP.macroTimer = setInterval(() => refreshMacroSentiment(true), 120000);
     }
-    runStatsAudit();
+    try { await runStatsAudit(); } catch (_) {}
+    try { await runCpAudit(); } catch (_) {}
   });
 }());

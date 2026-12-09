@@ -19,7 +19,14 @@ Web trading terminal interaktif hasil port penuh dari indikator TradingView **`B
    - **Emas Spot & COMEX (`XAU/USD`)**: Live proxy via `server.py` menggabungkan **Gold-API Spot** + **Yahoo Finance COMEX (`GC=F`, `SI=F`, `EURUSD=X`, `GBPUSD=X`)**.
    - **Deriv WebSocket v3**: Opsi live feed `wss://ws.derivws.com/websockets/v3` (`frxXAUUSD`, `cryBTCUSD`, `cryETHUSD`) dengan fallback otomatis ke Auto Feed bila koneksi diblokir ISP/firewall.
 
-3. **Live Grafik Interaktif & Trade Execution Desk (Buy/Sell + TP/SL)**
+3. **CyclePro AI v14.8 — Multi-Market Auto-Optimized + Winrate Validator** (engine `cyclepro-engine.js`)
+   - Port penuh dari Pine `CyclePro AI v14.8`: EMA 21/61/200, ATR adaptif, DMI/ADX, **DSS Bressert**, filter tren **HTF 4H/1D**, zona **SMC (Order Block & FVG)**, deteksi pola (H&S, triangle, flag, wedge, engulf, double top/bottom), **liquidity sweep**, dan cycle tracker **DCL / DCH / WCL** dengan estimasi tanggal.
+   - **AI Buy/Sell Score** + filter kualitas per profil market (Gold / Index / Crypto / Forex, auto-detect dari simbol), anti-chasing, ADX + EMA separation + volatility gate.
+   - **Order Engine non-repainting**: sinyal bar N dieksekusi di open bar N+1 (gap-shock guard, cooldown, EMA flip exit), SL adaptif per profil & timeframe, mode exit RR / partial-TP1-BE / TP1 1:1.
+   - **Winrate Validator**: statistik PF / Expectancy / Winrate / Max Drawdown / Loss Streak + verdict `SIAP REAL TRADING` / `PERLU OPTIMASI / DEMO` / `TIDAK LAYAK REAL` / `SAMPEL KURANG`, baik untuk chart aktif maupun audit 6 market sekaligus.
+   - Panel sinyal terpisah, drawer kalibrasi **🧩 CyclePro Input** (`data-cpcfg`, tersimpan di localStorage), tombol **Isi ke Ticket**, salin sinyal, dan overlay EMA 21/61/200 + marker entry pada chart.
+
+4. **Live Grafik Interaktif & Trade Execution Desk (Buy/Sell + TP/SL)**
    - Grafik HTML5 Canvas HiDPI interaktif (Pan, Wheel-Zoom, Crosshair OHLCV, Pick-Price-on-Chart).
    - **Order Entry Ticket**: Eksekusi **Market / Limit / Stop** `BUY / LONG` dan `SELL / SHORT` lengkap dengan **SL**, **TP1 (partial close 50% + Auto Breakeven)**, **TP2**, Kalkulator Risk % posisi otomatis, tombol **1-Klik `Isi ke Ticket` dari sinyal Bandz Po3**, dan manajemen posisi live (PnL real-time, `SL → BE`, `Close 50%`, `Edit SL/TP`, `Close`).
 
@@ -35,4 +42,5 @@ Buka browser ke: **http://localhost:8080**
 
 ```bash
 node tests/test-po3-engine.mjs
+node tests/test-cyclepro-engine.mjs
 ```
