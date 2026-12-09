@@ -11,6 +11,7 @@
   const { MARKETS, LiveFeedManager } = window.BandzFeedManager;
   const { TradeDesk } = window.BandzTradeDesk;
   const ChartClass = window.BandzPo3Chart;
+  const CycleProChartClass = window.CycleProChart;
 
   const SETTINGS_KEY = 'bandz_po3_settings_v3';
   const CP_SETTINGS_KEY = 'bandz_cyclepro_settings_v1';
@@ -139,6 +140,7 @@
   });
 
   let chart = null;
+  let cpChart = null;
 
   const feed = new LiveFeedManager({
     provider: APP.provider,
@@ -258,6 +260,7 @@
     updateRrrPreview();
 
     if (chart) chart.resetView();
+    if (cpChart) cpChart.resetView();
     await feed.switchMarket(symbol, tf);
     if (tfChanged) scanAllMarkets();
   }
@@ -346,6 +349,7 @@
       settings: { ...APP.cpSettings, mintick: sp.mintick, digits: sp.digits },
       nowMs: Date.now()
     });
+    if (cpChart) cpChart.setData({ analysis: APP.cpAnalysis, digits: sp.digits });
   }
 
   function renderCycleProPanel() {
@@ -1736,6 +1740,7 @@
     $('#btnZoomIn').addEventListener('click', () => chart && chart.zoomBy(1.25));
     $('#btnZoomOut').addEventListener('click', () => chart && chart.zoomBy(0.8));
     $('#btnResetChart').addEventListener('click', () => chart && chart.resetView());
+    if ($('#btnCpChartReset')) $('#btnCpChartReset').addEventListener('click', () => cpChart && cpChart.resetView());
 
     $('#btnSoundToggle').addEventListener('click', () => {
       APP.soundEnabled = !APP.soundEnabled;
@@ -1883,6 +1888,9 @@
         updateRrrPreview();
       }
     });
+    if (CycleProChartClass && $('#cpChartCanvas')) {
+      cpChart = new CycleProChartClass($('#cpChartCanvas'), { digits: marketSpec().digits });
+    }
     bindEvents();
     renderWalletAndDesk();
     updateQtyContractHint();

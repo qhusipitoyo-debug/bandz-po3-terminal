@@ -605,6 +605,23 @@
       <div id="auditCalibCompareWrap" style="margin-top:16px; display:none; overflow-x:auto;"></div>
     </div>
 
+    <!-- Dedicated CyclePro AI Interactive Chart -->
+    <div class="panel-box" style="margin-top:18px;" id="cpChartPanel">
+      <div class="panel-header">
+        <div>
+          <div class="eyebrow">CyclePro AI v14.8 · Interactive Engine Chart</div>
+          <h3>🧩 CyclePro AI Chart — EMA / Sinyal / Siklus</h3>
+          <p>Candle + EMA 21/61/200, marker pola · liquidity sweep · DCL/WCL, zona target DCH/DCL, dan level order aktif. Scroll = zoom · Drag = pan · Double-click = auto-fit.</p>
+        </div>
+        <div class="control-group">
+          <button class="btn-action" id="btnCpChartReset">⟲ Auto-Fit</button>
+        </div>
+      </div>
+      <div class="chart-canvas-wrap" style="height:460px;">
+        <canvas id="cpChartCanvas"></canvas>
+      </div>
+    </div>
+
     <!-- CyclePro AI Winrate Validator & Real-Trading Readiness -->
     <div class="panel-box" style="margin-top:18px;" id="cpStatsPanel">
       <div class="panel-header">
@@ -669,6 +686,7 @@
 
   <script src="po3-engine.js"></script>
   <script src="cyclepro-engine.js"></script>
+  <script src="cyclepro-chart.js"></script>
   <script src="po3-stats.js"></script>
   <script src="po3-macro.js"></script>
   <script src="feed-manager.js"></script>

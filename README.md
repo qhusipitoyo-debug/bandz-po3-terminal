@@ -24,7 +24,8 @@ Web trading terminal interaktif hasil port penuh dari indikator TradingView **`B
    - **AI Buy/Sell Score** + filter kualitas per profil market (Gold / Index / Crypto / Forex, auto-detect dari simbol), anti-chasing, ADX + EMA separation + volatility gate.
    - **Order Engine non-repainting**: sinyal bar N dieksekusi di open bar N+1 (gap-shock guard, cooldown, EMA flip exit), SL adaptif per profil & timeframe, mode exit RR / partial-TP1-BE / TP1 1:1.
    - **Winrate Validator**: statistik PF / Expectancy / Winrate / Max Drawdown / Loss Streak + verdict `SIAP REAL TRADING` / `PERLU OPTIMASI / DEMO` / `TIDAK LAYAK REAL` / `SAMPEL KURANG`, baik untuk chart aktif maupun audit 6 market sekaligus.
-   - Panel sinyal terpisah, drawer kalibrasi **🧩 CyclePro Input** (`data-cpcfg`, tersimpan di localStorage), tombol **Isi ke Ticket**, salin sinyal, dan overlay EMA 21/61/200 + marker entry pada chart.
+   - Panel sinyal terpisah, drawer kalibrasi **🧩 CyclePro Input** (`data-cpcfg`, tersimpan di localStorage), tombol **Isi ke Ticket**, salin sinyal, dan overlay EMA 21/61/200 + marker entry pada chart utama.
+   - **Chart CyclePro tersendiri** (`cyclepro-chart.js`): candle + EMA 21/61/200, marker pola / liquidity sweep / DCL-WCL, zona target ESTIMASI DCH/DCL, level order aktif (Entry/SL/TP1/TP2), crosshair OHLC, zoom (scroll), pan (drag), dan auto-fit (double-click / tombol).
 
 4. **Live Grafik Interaktif & Trade Execution Desk (Buy/Sell + TP/SL)**
    - Grafik HTML5 Canvas HiDPI interaktif (Pan, Wheel-Zoom, Crosshair OHLCV, Pick-Price-on-Chart).

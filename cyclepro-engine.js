@@ -311,6 +311,11 @@
 
   const cell = (text, tone) => ({ text: String(text ?? '–'), tone: tone || 'muted' });
 
+  function pushMarker(result, mk) {
+    result.markers.push(mk);
+    if (result.markers.length > 400) result.markers.shift();
+  }
+
   // ── Main analysis ───────────────────────────────────────────────────────────
   function analyze(params) {
     const p = params || {};
@@ -325,7 +330,7 @@
       cfg, bars, symbol: p.symbol || '', chartTf: p.chartTf || '5m',
       profile: detectProfile(p.symbol, p.assetClass),
       ema21: [], ema61: [], ema200: [], atr: [], adx: [], diPlus: [], diMinus: [], dss: [],
-      signalMarkers: [], alertLog: [], trades: [], equityCurve: [0],
+      signalMarkers: [], markers: [], cycleTargets: {}, alertLog: [], trades: [], equityCurve: [0],
       stats: {}, signalPanel: {}, header: {}, setupQuality: {}, displayOrder: {},
       cardSummary: {}, htf: {}
     };
@@ -500,9 +505,11 @@
       if (hasBullPattern) {
         lastPatternDir = 1; lastPatternAge = 0;
         lastPatternName = isInvHs ? 'INV H&S' : isDoubleBottom ? 'DBL BOTTOM' : isAscTriangle ? 'ASC TRI' : isFallingWedge ? 'FALL WEDGE' : isBullPennant ? 'BULL PENNANT' : isBullFlag ? 'BULL FLAG' : 'BULL ENGULF';
+        pushMarker(result, { bar: i, t: b.t, side: 1, kind: lastPatternName, price: l });
       } else if (hasBearPattern) {
         lastPatternDir = -1; lastPatternAge = 0;
         lastPatternName = isHs ? 'H&S' : isDoubleTop ? 'DBL TOP' : isDescTriangle ? 'DESC TRI' : isRisingWedge ? 'RISE WEDGE' : isBearPennant ? 'BEAR PENNANT' : isBearFlag ? 'BEAR FLAG' : 'BEAR ENGULF';
+        pushMarker(result, { bar: i, t: b.t, side: -1, kind: lastPatternName, price: h });
       } else if (isSymTriangle) {
         lastPatternDir = 0; lastPatternAge = 0; lastPatternName = 'SYM TRI';
       } else lastPatternAge++;
@@ -514,8 +521,8 @@
       const prevHigh = i > 0 ? high10[i - 1] : NaN;
       const isBullSweep = finite(prevLow) && l < prevLow && c > prevLow;
       const isBearSweep = finite(prevHigh) && h > prevHigh && c < prevHigh;
-      if (isBullSweep) { bullSweepAge = 0; bullSweepLow = l; } else bullSweepAge++;
-      if (isBearSweep) { bearSweepAge = 0; bearSweepHigh = h; } else bearSweepAge++;
+      if (isBullSweep) { bullSweepAge = 0; bullSweepLow = l; pushMarker(result, { bar: i, t: b.t, side: 1, kind: 'SWEEP', price: l }); } else bullSweepAge++;
+      if (isBearSweep) { bearSweepAge = 0; bearSweepHigh = h; pushMarker(result, { bar: i, t: b.t, side: -1, kind: 'SWEEP', price: h }); } else bearSweepAge++;
       const recentBullSweep = bullSweepAge <= mem && (!finite(bullSweepLow) || c >= bullSweepLow);
       const recentBearSweep = bearSweepAge <= mem && (!finite(bearSweepHigh) || c <= bearSweepHigh);
 
@@ -531,7 +538,10 @@
       const isNewDay = finite(prevDay) && dk !== prevDay;
       const dailyCross = isNewDay && dayCross.map.get(prevDay) === 1;
       const cycleReset = (cfg.cpUseDailyCycle && dayCross.ready && isSubDaily) ? dailyCross : buySignal;
-      if (cycleReset) dclAge = 1; else if (isNewDay) dclAge++;
+      if (cycleReset) {
+        dclAge = 1;
+        pushMarker(result, { bar: i, t: b.t, side: 0, kind: isBullishEma ? 'DCL' : 'WCL LOW', price: l });
+      } else if (isNewDay) dclAge++;
       if (cycleReset && isBullishEma) wclAge = 1; else if (isNewDay) wclAge++;
       prevDay = dk;
       inDchWindow = dclAge >= 8 && dclAge <= cfg.cpDchTargetDays;
@@ -767,6 +777,10 @@
       } else if (isLast) display = { side: 0, entry: NaN, sl: NaN, tp1: NaN, tp2: NaN, fresh: false, active: false, be: false };
 
       if (isLast || i === n - 2) {
+        result.cycleTargets = {
+          t1: cycleTarget1, t2: cycleTarget2, bull: isBullishEma,
+          label: isBullishEma ? 'ESTIMASI DCH (PUNCAK)' : 'ESTIMASI DCL (BOTTOM)'
+        };
         let smcStatus = cfg.cpUseSmc ? 'Out of Zone' : 'Disabled', smcTone = 'muted';
         if (cfg.cpUseSmc && (inBullFVG || bullFVG)) { smcStatus = 'Bull FVG Zone'; smcTone = 'bull'; }
         else if (cfg.cpUseSmc && inBullOB) { smcStatus = 'Bullish OB'; smcTone = 'bull'; }
@@ -894,6 +908,7 @@
       hasEnoughSample: false, verdict: { text: 'SAMPEL KURANG', tone: 'muted', reason: 'Data tidak cukup' }
     };
     result.signalPanel = {}; result.header = {}; result.setupQuality = {};
+    result.markers = []; result.cycleTargets = {};
     result.displayOrder = { side: 0, valid: false }; result.cardSummary = {};
     result.totals = { dclAge: 0, wclAge: 0, inDchWindow: false, estDcl: '–', estWcl: '–' };
     result.helpers = { fmtPrice: v => finite(v) ? v.toFixed(2) : '–' };

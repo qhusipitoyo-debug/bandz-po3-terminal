@@ -71,6 +71,8 @@ function testAnalyzeAndStatsShape() {
   assert.ok(r.signalPanel.action && r.signalPanel.scores);
   assert.ok(r.displayOrder && typeof r.displayOrder.valid === 'boolean');
   assert.ok(Array.isArray(r.trades));
+  assert.ok(Array.isArray(r.markers));
+  assert.ok(r.cycleTargets && 't1' in r.cycleTargets && 'label' in r.cycleTargets);
   assert.ok(r.equityCurve.length >= 1);
   console.log('✓ testAnalyzeAndStatsShape');
 }
@@ -134,14 +136,17 @@ function testUiWiring() {
   const app = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
   const chart = readFileSync(new URL('../po3-chart.js', import.meta.url), 'utf8');
   for (const id of ['cpDrawer', 'btnToggleCpDrawer', 'cpSignalPanel', 'cpPanelBody',
-    'cpQualityBadge', 'btnLoadCpToTicket', 'btnCopyCpSignal', 'cpStatsPanel',
+    'cpQualityBadge', 'btnLoadCpToTicket', 'btnCopyCpSignal', 'cpChartPanel',
+    'cpChartCanvas', 'btnCpChartReset', 'cpStatsPanel',
     'cpVerdictBadge', 'cpKpiGrid', 'cpGatesList', 'cpBySymbolWrap', 'btnRunCpAudit']) {
     assert.ok(html.includes(`id="${id}"`), `index.html missing #${id}`);
   }
   assert.ok(html.includes('src="cyclepro-engine.js"'), 'engine script not loaded');
+  assert.ok(html.includes('src="cyclepro-chart.js"'), 'dedicated chart script not loaded');
   assert.ok(html.includes('data-cpcfg="cpBtExitMode"'), 'calibration inputs missing');
   assert.ok(html.includes('data-cp-layer="cpChartOverlay"'), 'chart toolbar quick-toggle missing');
   assert.ok(app.includes('window.CycleProEngine'), 'app.js missing CyclePro global');
+  assert.ok(app.includes('window.CycleProChart') && app.includes('cpChart.setData'), 'app.js missing dedicated chart wiring');
   assert.ok(app.includes('runCycleProAnalysis') && app.includes('runCpAudit'), 'app.js missing CyclePro wiring');
   assert.ok(/cpChartOverlay:\s*true/.test(app), 'chart overlay must default to ON');
   assert.ok(chart.includes('cpOverlay'), 'chart overlay not wired');
