@@ -140,8 +140,10 @@ function testUiWiring() {
   }
   assert.ok(html.includes('src="cyclepro-engine.js"'), 'engine script not loaded');
   assert.ok(html.includes('data-cpcfg="cpBtExitMode"'), 'calibration inputs missing');
+  assert.ok(html.includes('data-cp-layer="cpChartOverlay"'), 'chart toolbar quick-toggle missing');
   assert.ok(app.includes('window.CycleProEngine'), 'app.js missing CyclePro global');
   assert.ok(app.includes('runCycleProAnalysis') && app.includes('runCpAudit'), 'app.js missing CyclePro wiring');
+  assert.ok(/cpChartOverlay:\s*true/.test(app), 'chart overlay must default to ON');
   assert.ok(chart.includes('cpOverlay'), 'chart overlay not wired');
   console.log('✓ testUiWiring');
 }

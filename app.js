@@ -57,7 +57,7 @@
   }
 
   function loadCpSettings() {
-    const base = { ...(CyclePro ? CyclePro.DEFAULT_SETTINGS : {}), cpChartOverlay: false };
+    const base = { ...(CyclePro ? CyclePro.DEFAULT_SETTINGS : {}), cpChartOverlay: true };
     try {
       const raw = localStorage.getItem(CP_SETTINGS_KEY);
       if (raw) Object.assign(base, JSON.parse(raw));
@@ -1616,7 +1616,9 @@
     $('#selectPreset').value = APP.settings.poPreset;
     document.querySelectorAll('#layerQuickToggles .chip').forEach(btn => {
       const l = btn.getAttribute('data-layer');
-      btn.classList.toggle('active', Boolean(APP.settings[l]));
+      const cl = btn.getAttribute('data-cp-layer');
+      if (l) btn.classList.toggle('active', Boolean(APP.settings[l]));
+      if (cl) btn.classList.toggle('active', Boolean(APP.cpSettings[cl]));
     });
   }
 
@@ -1670,7 +1672,7 @@
     });
 
     if ($('#btnResetCp')) $('#btnResetCp').addEventListener('click', () => {
-      APP.cpSettings = { ...CyclePro.DEFAULT_SETTINGS, cpChartOverlay: false };
+      APP.cpSettings = { ...CyclePro.DEFAULT_SETTINGS, cpChartOverlay: true };
       saveCpSettings();
       syncPineInputsFromState();
       runPo3Analysis(true);
@@ -1710,6 +1712,15 @@
     });
 
     $('#layerQuickToggles').addEventListener('click', e => {
+      const cpBtn = e.target.closest('[data-cp-layer]');
+      if (cpBtn) {
+        const ck = cpBtn.getAttribute('data-cp-layer');
+        APP.cpSettings[ck] = !APP.cpSettings[ck];
+        saveCpSettings();
+        syncPineInputsFromState();
+        runPo3Analysis(true);
+        return;
+      }
       const btn = e.target.closest('[data-layer]');
       if (!btn) return;
       const k = btn.getAttribute('data-layer');
