@@ -1192,7 +1192,8 @@
           endTime: NaN,
           status: 0, // 0 pending, 1 open, 2 TP1 runner at BE, 3 TP2, 4 BE after TP1, -1 SL, -2 cancelled
           c2Bar: rc.c2StartBar,
-          expT: poOrdValidUntil(rc, kind, barT)
+          expT: poOrdValidUntil(rc, kind, barT),
+          deadPrev: false
         };
         poTrades.push(tr);
         while (poTrades.length > 300) poTrades.shift();
@@ -1219,7 +1220,10 @@
             recDead = !rq.alive || (t.kind === 'C3' && rq.spot3Dead) || (t.kind === 'C4' && rq.spot4Dead);
           }
           const mktNow = (t.kind === 'CISD' || cfg.poOrdEntryMode === 'Market') && t.sigBar === barIdx;
-          const doFill = canFill && touch && !expired && (mktNow || !recDead);
+          // A resting limit fills intrabar, before this bar's close is known. Only a death already
+          // known at the PREVIOUS close may block the fill (otherwise losing fills are dropped).
+          const doFill = canFill && touch && !expired && (mktNow || !t.deadPrev);
+          t.deadPrev = recDead;
           if (doFill) {
             t.status = 1;
             t.fillBar = barIdx;

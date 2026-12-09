@@ -1270,7 +1270,7 @@
     vBadge.textContent = `${readiness.badge} (${readiness.passedCount}/${readiness.totalGates} Gates)`;
     vBadge.className = `badge-pill ${readiness.status === 'READY' ? 'buy' : readiness.status === 'CONDITIONAL' ? 'accent' : 'sell'}`;
     $('#auditVerdictSummary').textContent = readiness.summary;
-    $('#auditMetaInfo').innerHTML = `TF: <b>${esc(audit.tf.toUpperCase())}</b> · <b>${audit.totalBars.toLocaleString('en-US')}</b> Bars · <b>${esc(audit.preset || '')}</b><br>Trend: <b>${esc(audit.trendFilter || 'Off')}</b> · Entry: <b>${esc(audit.entryMode)}</b> · Fee: <b>-${audit.feeR}R</b> · Uji: <b>${audit.testedCount || 1} market</b> (Bonferroni m=${readiness.mTests})`;
+    $('#auditMetaInfo').innerHTML = `TF: <b>${esc(audit.tf.toUpperCase())}</b> · <b>${audit.totalBars.toLocaleString('en-US')}</b> Bars · <b>${esc(audit.preset || '')}</b><br>Trend: <b>${esc(audit.trendFilter || 'Off')}</b> · Entry: <b>${esc(audit.entryMode)}</b> · Spread: <b>rata-rata -${audit.avgSpreadR}R</b> · Fee tambahan: <b>-${audit.feeR}R</b> · Uji: <b>${audit.testedCount || 1} market</b> (Bonferroni m=${readiness.mTests})`;
 
     const kpis = [
       {
