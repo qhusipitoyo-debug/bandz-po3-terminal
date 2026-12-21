@@ -17,7 +17,7 @@ Web trading terminal interaktif hasil port penuh dari indikator TradingView **`B
 2. **Live Market Feeds (Emas & Kripto)**
    - **Kripto & Gold Token 24/7**: Real-time WebSocket & REST dari **Binance Vision** (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `XRPUSDT`, `PAXGUSDT`).
    - **Emas Spot & COMEX (`XAU/USD`)**: Live proxy via `server.py` menggabungkan **Gold-API Spot** + **Yahoo Finance COMEX (`GC=F`, `SI=F`, `EURUSD=X`, `GBPUSD=X`)**.
-   - **Deriv WebSocket v3**: Opsi live feed `wss://ws.derivws.com/websockets/v3` (`frxXAUUSD`, `cryBTCUSD`, `cryETHUSD`) dengan fallback otomatis ke Auto Feed bila koneksi diblokir ISP/firewall.
+   - **Deriv WebSocket v3**: Opsi live feed `wss://ws.derivws.com/websockets/v3` (`frxXAUUSD`, `cryBTCUSD`, `cryETHUSD`) dengan retry 3× (jeda 30 detik) dan fallback otomatis ke Auto Feed bila koneksi diblokir ISP/firewall (Cloudflare 1016/530). Bid/ask fallback XAUUSD diberi label **spread estimasi** (`spot ±0.18`), bukan spread broker/Deriv.
 
 3. **CyclePro AI v14.8 — Multi-Market Auto-Optimized + Winrate Validator** (engine `cyclepro-engine.js`)
    - Port penuh dari Pine `CyclePro AI v14.8`: EMA 21/61/200, ATR adaptif, DMI/ADX, **DSS Bressert**, filter tren **HTF 4H/1D**, zona **SMC (Order Block & FVG)**, deteksi pola (H&S, triangle, flag, wedge, engulf, double top/bottom), **liquidity sweep**, dan cycle tracker **DCL / DCH / WCL** dengan estimasi tanggal.
@@ -44,4 +44,13 @@ Buka browser ke: **http://localhost:8080**
 ```bash
 node tests/test-po3-engine.mjs
 node tests/test-cyclepro-engine.mjs
+node tests/test-feed-manager.cjs   # retry Deriv 3x + status fallback
 ```
+
+## 🔍 Diagnostik Deriv vs Gold-API
+
+```bash
+node tools/cek-deriv-vs-goldapi.mjs
+```
+
+Skrip ini membandingkan spot `gold-api.com` dengan bid/ask `frxXAUUSD` Deriv, melakukan 3× retry (jeda 30 detik), dan mencatat `cf-ray` Cloudflare bila endpoint menolak koneksi (mis. `1016 Origin DNS error` / HTTP `530`).
