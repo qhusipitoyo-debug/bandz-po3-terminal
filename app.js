@@ -213,12 +213,16 @@
   function renderFeedStatus(st) {
     const el = $('#feedStatusBadge');
     if (!el) return;
-    if (st.note) {
+    if (st.note && !st.silent) {
       showToast('Live Feed Status', st.note, st.derivConnected ? 'bull' : 'accent');
     }
     if (APP.provider === 'deriv' && st.derivConnected) {
       el.innerHTML = '<span class="live-pulse-dot"></span> 🟢 DERIV WEBSOCKET v3 LIVE';
       el.style.color = 'var(--green)';
+    } else if (APP.provider === 'deriv' && !st.derivConnected) {
+      const err = st.derivLastError ? ` · ${String(st.derivLastError).slice(0, 48)}` : '';
+      el.innerHTML = `<span class="live-pulse-dot"></span> 🟡 DERIV OFFLINE — AUTO FEED (spread estimasi)${err}`;
+      el.style.color = 'var(--amber)';
     } else if (st.binanceConnected && st.hasBackendProxy) {
       el.innerHTML = '<span class="live-pulse-dot"></span> 🟢 BINANCE VISION WS + GOLD SPOT/COMEX';
       el.style.color = 'var(--green)';
@@ -575,7 +579,9 @@
   function updateTicketLiveQuote() {
     const { bid, ask } = getCurrentBidAsk();
     const el = $('#ticketLivePrice');
-    if (el) el.textContent = `Bid: ${fmtPx(APP.symbol, bid)} | Ask: ${fmtPx(APP.symbol, ask)}`;
+    const q = feed.quotes[APP.symbol];
+    const est = q && q.spreadEstimated ? ' · spread estimasi' : '';
+    if (el) el.textContent = `Bid: ${fmtPx(APP.symbol, bid)} | Ask: ${fmtPx(APP.symbol, ask)}${est}`;
     const sum = desk.getSummary();
     const eqEl = $('#ticketEquityBadge');
     if (eqEl) eqEl.textContent = `Equity: $${sum.equity.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;

@@ -12,6 +12,11 @@
   const BINANCE_WS = 'wss://data-stream.binance.vision/stream';
   const GOLD_API = 'https://api.gold-api.com/price';
   const DERIV_WS_BASE = 'wss://ws.derivws.com/websockets/v3';
+  const DERIV_CONNECT_TIMEOUT_MS = 5500;
+  const DERIV_RETRY_MAX = 3;
+  const DERIV_RETRY_DELAY_MS = 30000;
+  // Fallback XAUUSD bid/ask di mode browser: spot ±0.18. Ini BUKAN spread broker/Deriv.
+  const XAU_FALLBACK_HALF_SPREAD = 0.18;
 
   const MARKETS = {
     XAUUSD: {
@@ -158,6 +163,9 @@
       this.derivWs = null;
       this.derivConnected = false;
       this.derivSubs = new Map();
+      this.derivAttempt = 0;
+      this.derivRetryTimer = null;
+      this.derivLastError = '';
       this.quotePollTimer = null;
       this.bundlePollTimer = null;
       this.binanceReconnectTimer = null;
@@ -283,10 +291,12 @@
           const paxgChg = this.quotes.PAXGUSDT ? this.quotes.PAXGUSDT.changePct : 0;
           this._applyQuote('XAUUSD', {
             price: Math.round(px * 100) / 100,
-            bid: Math.round((px - 0.18) * 100) / 100,
-            ask: Math.round((px + 0.18) * 100) / 100,
+            bid: Math.round((px - XAU_FALLBACK_HALF_SPREAD) * 100) / 100,
+            ask: Math.round((px + XAU_FALLBACK_HALF_SPREAD) * 100) / 100,
             changePct: (this.quotes.XAUUSD && Number.isFinite(this.quotes.XAUUSD.changePct)) ? this.quotes.XAUUSD.changePct : paxgChg,
-            source: 'Gold-API Spot'
+            source: 'Gold-API Spot (spread estimasi)',
+            spreadEstimated: true,
+            quoteNote: `Bid/ask simulasi spot ±${XAU_FALLBACK_HALF_SPREAD}; bukan spread Deriv/MT5`
           });
         }
         if (rXag.status === 'fulfilled' && rXag.value && Number.isFinite(Number(rXag.value.price))) {
@@ -754,23 +764,57 @@
 
     connectDerivStream() {
       this.closeDerivStream();
+      this._openDerivSocket(0);
+    }
+
+    _clearDerivRetry() {
+      if (this.derivRetryTimer) {
+        clearTimeout(this.derivRetryTimer);
+        this.derivRetryTimer = null;
+      }
+    }
+
+    _closeDerivSocket() {
+      if (this.derivWs) {
+        try { this.derivWs.onclose = null; this.derivWs.close(); } catch (_) {}
+        this.derivWs = null;
+      }
+    }
+
+    _openDerivSocket(attempt) {
+      this._clearDerivRetry();
+      this._closeDerivSocket();
+      this.derivAttempt = attempt;
       const url = `${DERIV_WS_BASE}?app_id=${encodeURIComponent(this.derivAppId)}`;
       let settled = false;
 
-      const timeoutId = setTimeout(() => {
-        if (!settled) {
-          this.derivConnected = false;
-          this._emitStatus('Deriv WS timeout (ISP/Firewall?) — fallback ke Auto Feed aktif');
-          try { if (this.derivWs) this.derivWs.close(); } catch (_) {}
+      const fail = reason => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        this.derivConnected = false;
+        this.derivLastError = reason;
+        this._closeDerivSocket();
+        if (attempt + 1 < DERIV_RETRY_MAX) {
+          const next = attempt + 1;
+          this._emitStatus(`Deriv ${reason} — retry ${next}/${DERIV_RETRY_MAX} dalam ${DERIV_RETRY_DELAY_MS / 1000}d, Auto Feed aktif`, { silent: true });
+          this.derivRetryTimer = setTimeout(() => this._openDerivSocket(next), DERIV_RETRY_DELAY_MS);
+        } else {
+          this._emitStatus(`Deriv gagal ${DERIV_RETRY_MAX}x (${reason}) — Auto Feed aktif, spread XAU estimasi`);
         }
-      }, 5500);
+      };
+
+      const timeoutId = setTimeout(() => fail('timeout / HTTP 530-1016?'), DERIV_CONNECT_TIMEOUT_MS);
 
       try {
         const ws = new WebSocket(url);
         this.derivWs = ws;
         ws.onopen = () => {
+          if (settled) { try { ws.close(); } catch (_) {} return; }
           settled = true;
           clearTimeout(timeoutId);
+          this.derivAttempt = 0;
+          this.derivLastError = '';
           this.derivConnected = true;
           this._emitStatus('Deriv WebSocket v3 Online');
           this.subscribeDerivActive();
@@ -779,7 +823,8 @@
           try {
             const msg = JSON.parse(ev.data);
             if (msg.error) {
-              this._emitStatus(`Deriv: ${msg.error.message}`);
+              this.derivLastError = msg.error.message || JSON.stringify(msg.error);
+              this._emitStatus(`Deriv: ${this.derivLastError}`);
               return;
             }
             if (msg.msg_type === 'candles' && Array.isArray(msg.candles)) {
@@ -811,23 +856,20 @@
             }
           } catch (_) { /* ignore */ }
         };
-        ws.onerror = () => {
-          settled = true;
-          clearTimeout(timeoutId);
-          this.derivConnected = false;
-          this._emitStatus('Deriv WS gagal terhubung — Auto Feed tetap aktif');
+        ws.onerror = e => {
+          const detail = e && e.message ? `: ${e.message}` : '';
+          fail(`WS error${detail}`);
         };
         ws.onclose = () => {
           clearTimeout(timeoutId);
+          if (!settled) { fail('WS closed sebelum open'); return; }
           this.derivConnected = false;
           this._emitStatus('Deriv WS terputus — resync bundle dari Auto Feed');
           // Resync so the bundle never keeps a half-Deriv / half-Binance mix
           if (this.provider === 'deriv') this.loadBundle(this.activeSymbol, this.activeTf, true);
         };
       } catch (e) {
-        clearTimeout(timeoutId);
-        this.derivConnected = false;
-        this._emitStatus();
+        fail(`WS construct error: ${e.message}`);
       }
     }
 
@@ -908,11 +950,11 @@
     }
 
     closeDerivStream() {
-      if (this.derivWs) {
-        try { this.derivWs.onclose = null; this.derivWs.close(); } catch (_) {}
-        this.derivWs = null;
-      }
+      this._clearDerivRetry();
+      this._closeDerivSocket();
       this.derivConnected = false;
+      this.derivAttempt = 0;
+      this.derivLastError = '';
     }
 
     async _fetch1hSeries(sym, hasProxy) {
@@ -1081,13 +1123,15 @@
       return basePayload;
     }
 
-    _emitStatus(customNote) {
+    _emitStatus(customNote, opts = {}) {
       this.onStatus({
         provider: this.provider,
         binanceConnected: this.binanceConnected,
         derivConnected: this.derivConnected,
         hasBackendProxy: Boolean(this.hasBackendProxy),
-        note: customNote || ''
+        note: customNote || '',
+        silent: Boolean(opts.silent),
+        derivLastError: this.derivLastError || ''
       });
     }
   }
