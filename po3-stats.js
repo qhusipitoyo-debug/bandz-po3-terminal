@@ -358,9 +358,12 @@
     let summary = '';
     const recommendations = [];
 
+    // Gate bertanda critical wajib lolos semua sebelum status READY
+    const criticalFailed = gates.filter(g => g.critical && !g.passed);
+
     if (full.n === 0) {
       summary = 'Belum ada trade tertutup pada periode & filter ini. Naikkan jumlah bar historis, pindah ke timeframe 5m/15m, atau longgarkan filter T-Spot.';
-    } else if (passedCount >= 5 && outSample.profitFactor >= 1.25 && outSample.expectancyR >= 0.15 && full.n >= 30) {
+    } else if (criticalFailed.length === 0 && passedCount >= 5 && outSample.profitFactor >= 1.25 && outSample.expectancyR >= 0.15 && full.n >= 30) {
       status = 'READY';
       badge = '✅ LAYAK REAL TRADING (Micro Lot / Bertahap)';
       summary = `Edge tervalidasi secara statistik (OOS PF ${outSample.profitFactor}, Expectancy +${outSample.expectancyR}R/trade, SQN ${full.sqn}). Gunakan risiko maksimal 0.5%–1% per posisi saat mulai real trading.`;
@@ -420,7 +423,12 @@
 
       const closed = res.poTrades
         .filter(t => t.status === 3 || t.status === 4 || t.status === -1 || t.status === 2)
-        .map(t => ({ ...t, symbol: ds.symbol, label: ds.label || ds.symbol, costR: spreadCostR(ds.symbol, t.entry, t.sl, opts.spreads || SPREADS) }));
+        // ASUMSI: slippage saat kena SL = slSlipMult x spread (default 0.5)
+        .map(t => {
+          const spreadR = spreadCostR(ds.symbol, t.entry, t.sl, opts.spreads || SPREADS);
+          const slipMult = Number.isFinite(opts.slSlipMult) ? opts.slSlipMult : 0.5;
+          return { ...t, symbol: ds.symbol, label: ds.label || ds.symbol, costR: spreadR * (t.status === -1 ? 1 + slipMult : 1) };
+        });
       const openRun = res.poTrades.filter(t => t.status === 0 || t.status === 1).length;
 
       allClosed.push(...closed);
