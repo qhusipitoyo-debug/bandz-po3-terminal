@@ -216,12 +216,12 @@ function testStatisticalAuditAndReadiness() {
   const ci = Stats.wilsonCi95(30, 50);
   assert.ok(ci.low > 45 && ci.high < 74, `Unexpected CI: ${JSON.stringify(ci)}`);
 
-  // Construct 60 synthetic trades with genuine 2:1/4:1 edge (60% win rate) -> READY
+  // Construct 70 synthetic trades with genuine 2:1/4:1 edge (60% win rate) -> READY
   const makeTrade = (idx, status) => ({
     side: 1, kind: 'C3', entry: 100, sl: 95, tp1: 110, tp2: 120, sigTime: idx * 3600000, status
   });
   const goodTrades = [];
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 70; i++) {
     const st = (i % 5 === 0 || i % 5 === 1) ? -1 : (i % 5 === 2 ? 4 : 3); // 40% SL, 20% TP1+BE (+1R), 40% TP2 (+3R)
     goodTrades.push(makeTrade(i, st));
   }
@@ -231,6 +231,10 @@ function testStatisticalAuditAndReadiness() {
   const oosG = Stats.computeTradeMetrics(goodTrades.slice(split), 50, 0.05);
   const ready = Stats.evaluateReadiness(fullG, isG, oosG);
   assert.equal(ready.status, 'READY', `Expected READY, got ${ready.status}`);
+  // Gate critical gagal (OOS n=18 < 20) -> tidak boleh READY
+  const few = goodTrades.slice(0, 60);
+  const m = l => Stats.computeTradeMetrics(l, 50, 0.05);
+  assert.notEqual(Stats.evaluateReadiness(m(few), m(few.slice(0, 42)), m(few.slice(42))).status, 'READY');
   assert.ok(fullG.pValue < 0.05, 'Expected statistically significant p-value < 0.05');
 
   // Construct losing sequence (70% SL) -> NOT_READY
