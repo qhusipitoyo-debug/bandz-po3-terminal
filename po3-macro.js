@@ -457,6 +457,7 @@
       regime,
       aiCatalyst,
       news: newsRes,
+      calendar: p.calendar,
       assetBias
     };
   }

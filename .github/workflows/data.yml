@@ -1,0 +1,17 @@
+name: data-makro
+on:
+  schedule: [{cron: '*/15 * * * *'}]
+  workflow_dispatch:
+permissions: {contents: write}
+concurrency: data-makro
+jobs:
+  ambil:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/ambil-data.py
+      - run: |
+          mkdir out && cp macro.json out/ && cd out
+          git init -q -b data && git add macro.json
+          git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -qm data
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" data

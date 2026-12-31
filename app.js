@@ -331,6 +331,7 @@
     renderPo3Header();
     renderSignalPanel();
     renderCycleProPanel();
+    if (window.BandzConfluence) window.BandzConfluence.render(APP, Macro);
     renderPeersAndChecklist();
     renderSingleScannerCard(APP.symbol, result);
     if (APP.macroReport) {
@@ -1001,6 +1002,7 @@
       const raw = await feed.loadMacroData(force);
       APP.macroReport = Macro.evaluateMacroSentiment(raw);
       renderMacroPanel();
+      if (window.BandzConfluence) window.BandzConfluence.render(APP, Macro);
       updateScannerMacroTags();
     } catch (e) {
       console.warn('[Macro] Load error:', e);

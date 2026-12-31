@@ -1017,6 +1017,14 @@
       }
 
       if (!basePayload) {
+        try { // data dari GitHub Actions (branch "data")
+          const r = await fetch('https://raw.githubusercontent.com/qhusipitoyo-debug/bandz-po3-terminal/data/macro.json', { cache: 'no-store' });
+          const j = r.ok ? await r.json() : null;
+          if (j && j.indicators && now - j.updatedAt < 30 * 60000) basePayload = j;
+        } catch (_) { /* lanjut ke fallback lama */ }
+      }
+
+      if (!basePayload) {
         // Static GitHub Pages CORS-verified fallback
         const [rFng, rCg, rEurTk, rEurKl, rHn] = await Promise.allSettled([
           fetch('https://api.alternative.me/fng/?limit=2', { cache: 'no-store' }).then(r => r.json()),
