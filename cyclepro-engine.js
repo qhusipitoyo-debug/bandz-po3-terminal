@@ -287,6 +287,18 @@
     return { dir: dirs[idx] || 0, ready: true, buckets: r.length };
   }
 
+  // Arah HTF per bar: hanya memakai candle HTF yang sudah close sebelum bar tsb.
+  function htfDirPerBar(bars, fastLen, slowLen, sec) {
+    const r = resampleBars(bars, sec), ms = sec * 1000;
+    const c = r.map(x => x.c), f = emaSeries(c, fastLen), sl = emaSeries(c, slowLen);
+    let j = -1;
+    return bars.map(b => {
+      while (j + 1 < r.length && r[j + 1].t + ms <= b.t) j++;
+      if (j < slowLen + 1) return null;
+      return (f[j] > sl[j] && f[j] >= f[j - 2]) ? 1 : (f[j] < sl[j] && f[j] <= sl[j - 2]) ? -1 : 0;
+    });
+  }
+
   function dailyCrossMap(bars, dssPeriod, dssSmooth) {
     const r = resampleBars(bars, 86400);
     const map = new Map();
@@ -387,6 +399,7 @@
     const htfBuyOk = !useHtfNow || !htfActive.ready || htfActive.dir === 1;
     const htfSellOk = !useHtfNow || !htfActive.ready || htfActive.dir === -1;
 
+    const htfBar = htfDirPerBar(bars, cfg.cpEmaFastLen, cfg.cpEmaSlowLen, isBelow4H ? 14400 : 86400);
     const dayCross = cfg.cpUseDailyCycle ? dailyCrossMap(bars, cfg.cpDssPeriod, cfg.cpDssSmooth) : { map: new Map(), ready: false };
     const allowBuy = cfg.cpTradeDirMode === 'Both (Buy & Sell)' || cfg.cpTradeDirMode === 'Buy Only';
     const allowSell = cfg.cpTradeDirMode === 'Both (Buy & Sell)' || cfg.cpTradeDirMode === 'Sell Only';
@@ -586,6 +599,9 @@
       sellScore = clamp(sellScore, 0, 100);
 
       // ── Filters ──
+      const hd = htfBar[i];
+      const htfBuyOk = !useHtfNow || hd === null || hd === 1;
+      const htfSellOk = !useHtfNow || hd === null || hd === -1;
       const trendSepOk = finite(e21) && finite(e61) && a > 0 && Math.abs(e21 - e61) >= a * profMinEmaSepAtr;
       const adxOk = !cfg.cpUseAdxFilter || ((finite(adx) && (adx >= profMinAdx || (finite(adx2) && adx > adx2 && adx >= profMinAdx - 3))) && trendSepOk);
       const volOk = !isBelow4H || !finite(avgAtr50[i]) || a >= avgAtr50[i] * 0.75;
